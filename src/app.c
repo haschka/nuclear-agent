@@ -691,6 +691,38 @@ static void draw_side(int y0, int x, int h, int w)
             put_str_ell(y, x + 3, w - 4, sty(st == 0 ? C_DIM : st == 1 ? C_NORMAL : C_LABEL), txt);
         }
     }
+    /* background jobs: the running ones, and those that ended in the last two minutes */
+    job_info_t *jv = NULL;
+    int nj = jobs_list(&jv), njs = 0, njr = 0;
+    long long tnow = now_ms();
+    for (int i = 0; i < nj; i++) {
+        njr += jv[i].running;
+        njs += jv[i].running || tnow - jv[i].t1 < 120000;
+    }
+    if (njs && y + 2 < end) {
+        y++;
+        snprintf(cnt, sizeof(cnt), "%d", njr);
+        y += side_heading(y, x, w, "Jobs", njr ? cnt : NULL);
+        for (int i = nj - 1; i >= 0 && y < end; i--) {
+            job_info_t *j = &jv[i];
+            if (!j->running && tnow - j->t1 >= 120000) continue;
+            const char *g = j->running ? spinner(tnow) : j->code == 0 && !j->killed ? G.check : G.cross;
+            put_str(y, x + 1, 2, sty(j->running ? C_ACCENT : j->code == 0 && !j->killed ? C_OK : C_ERROR), g);
+            char d[32];
+            fmt_dur(d, sizeof(d), (j->running ? tnow : j->t1) - j->t0);
+            char *tail = j->running ? xstrdup(d) : j->killed ? xstrdup("stopped") : xasprintf("exit %d", j->code);
+            int tw = u8_width(tail);
+            char *lab = xasprintf("job_%d %s", j->id, j->cmd);
+            for (char *q = lab; *q; q++)
+                if (*q == '\n' || *q == '\t') *q = ' ';
+            put_str_ell(y, x + 3, w - tw - 5, sty(j->running ? C_NORMAL : C_DIM), lab);
+            put_str(y, x + w - tw - 1, tw, sty(C_DIM), tail);
+            free(lab);
+            free(tail);
+            y++;
+        }
+    }
+    jobs_list_free(jv, nj);
     if (A.nfiles && y + 2 < end) {
         y++;
         snprintf(cnt, sizeof(cnt), "%d", A.nfiles);
@@ -805,7 +837,7 @@ static void draw_activity(int y, int x, int w)
         c += put_str(y, x, 2, sty(st == AS_THINKING ? C_ACCENT2 : C_ACCENT), spinner(t));
         c += put_str(y, x + c, 1, sty(C_NORMAL), " ");
     }
-    const char *hint = st == AS_ERROR ? "" : "C-g cancel";
+    const char *hint = st == AS_ERROR ? "" : a->bash_fg > 0 ? "C-x & background  C-g cancel" : "C-g cancel";
     int hw = u8_width(hint);
     put_str_ell(y, x + c, w - c - hw - 2, sty(st == AS_ERROR ? C_ERROR : C_LABEL), b.s);
     put_str(y, x + w - hw, hw, sty(C_DIM), hint);
@@ -1042,6 +1074,8 @@ static void draw_help(void)
         "C-x t", "tools: switch tools on and off (the filter)",
         "C-x s / C-x n", "sessions / new session",
         "C-x c", "compact the conversation",
+        "C-x j  /jobs", "background jobs: output, stop",
+        "C-x &", "move the running command to the background",
         "C-x 1", "show or hide the side pane",
         "M-x", "commands, with completion",
         "/skills  /<skill> ...", "list the skills / use one for a request",
@@ -1050,7 +1084,7 @@ static void draw_help(void)
         "", "",
         "mouse", "drag selects into PRIMARY, middle click pastes,",
         "", "click folds/unfolds, wheel scrolls, F2 gives the mouse back",
-        "/commands", "/mode /model /yolo /image /new /sessions /compact /tools /help",
+        "/commands", "/mode /model /yolo /image /new /sessions /compact /tools /jobs /help",
     };
     int n = (int)ARRAY_LEN(keys) / 2;
     int kw = 0, dw = 0;
@@ -1503,6 +1537,7 @@ static const char *const commands[] = {
     "yolo", "tools", "attach-image", "compact", "cancel", "agents", "toggle-thinking",
     "toggle-tool-output", "toggle-side-pane", "copy-last-answer", "copy-conversation",
     "mouse", "probe-endpoints", "mcp-restart", "lsp-restart", "skills", "write-config", "help", "quit",
+    "jobs", "background-command",
 };
 
 static void complete_command(const char *in, strlist *out)
@@ -1549,6 +1584,29 @@ static void set_view(agent_t *a)
     S.dirty = 1;
 }
 
+/* the one way the main agent changes endpoint (C-x e, /model NAME, a mode
+ * switch): the choice is remembered for the mode (the orchestra's master or
+ * the default), and the move goes through agent_switch_endpoint, which
+ * compacts first when the conversation is too long for the new context */
+static int main_use_endpoint(endpoint_t *e, int remember, int quiet)
+{
+    if (!e || !A.main) return 0;
+    if (remember) {
+        if (A.mode == MODE_ORCHESTRA) {
+            free(CF.orchestra.master);
+            CF.orchestra.master = xstrdup(e->name);
+        } else {
+            CF.default_ep = (int)(e - CF.eps);
+        }
+    }
+    if (A.main->ep == e && !A.main->ep_next) return 0;
+    agent_switch_endpoint(A.main, e);
+    if (!quiet)
+        message(0, "The main agent %s %s (%s)", A.main->ep == e ? "now uses" : "moves at its next request to",
+                e->name, ep_model(e));
+    return 1;
+}
+
 static void cmd_mode(int m)
 {
     if (A.busy) {
@@ -1558,16 +1616,19 @@ static void cmd_mode(int m)
     if (m < 0) m = (A.mode + 1) % MODE__COUNT;
     app_lock();
     A.mode = m;
-    if (m == MODE_ORCHESTRA && CF.orchestra.master) {
-        endpoint_t *e = conf_endpoint(CF.orchestra.master);
-        if (e) A.main->ep = e;
-    }
     app_unlock();
+    /* the orchestra's master leads there; the default everywhere else */
+    endpoint_t *e = m == MODE_ORCHESTRA && CF.orchestra.master ? conf_endpoint(CF.orchestra.master) : NULL;
+    if (!e && CF.default_ep >= 0 && CF.default_ep < CF.neps && !CF.eps[CF.default_ep].removed)
+        e = &CF.eps[CF.default_ep];
     const char *what = m == MODE_SINGLE ? "one model answers"
                        : m == MODE_ENSEMBLE ? "workers answer independently, a judge votes"
                        : m == MODE_ORCHESTRA ? "the master delegates to subagents on the endpoints"
                                              : "plan, two ideas, solve, test, review and repair";
-    message(0, "Mode: %s (%s)", mode_name(m), what);
+    if (main_use_endpoint(e, 0, 1))
+        message(0, "Mode: %s (%s); the main agent is on %s", mode_name(m), what, e->name);
+    else
+        message(0, "Mode: %s (%s)", mode_name(m), what);
 }
 
 /* ======================================================================
@@ -2491,11 +2552,7 @@ static void cmd_endpoint(void)
     }
     if (k >= 0) {
         endpoint_t *e = &CF.eps[map[k]];
-        if (A.mode == MODE_ORCHESTRA) CF.orchestra.master = xstrdup(e->name);
-        else CF.default_ep = map[k];
-        agent_switch_endpoint(A.main, e);
-        message(0, "The main agent %s %s (%s)", A.main->ep == e ? "now uses" : "moves at its next request to",
-                e->name, ep_model(e));
+        if (!main_use_endpoint(e, 1, 0)) message(0, "The main agent stays on %s", e->name);
     }
     for (int i = 0; i < n; i++) free(items[i]);
     free(items);
@@ -2555,6 +2612,216 @@ static void new_session(void)
     A.main = agent_new(AK_MAIN, "main", ep, 0, NULL, A.cwd);
     set_view(A.main);
     message(0, "New session");
+}
+
+/* ---- background jobs --------------------------------------------------- */
+
+/* terminal output as plain lines: escape sequences out, carriage returns
+ * keep what was written last on the line, tabs become spaces */
+static void term_lines(const char *p, size_t n, strlist *out)
+{
+    strbuf line;
+    sb_init(&line);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == 27) {
+            /* CSI ... final byte, OSC ... BEL or ST, or one character */
+            if (i + 1 < n && p[i + 1] == '[') {
+                i += 2;
+                while (i < n && !((unsigned char)p[i] >= 0x40 && (unsigned char)p[i] <= 0x7e)) i++;
+            } else if (i + 1 < n && p[i + 1] == ']') {
+                i += 2;
+                while (i < n && p[i] != 7 && !(p[i] == 27 && i + 1 < n && p[i + 1] == '\\')) i++;
+                if (i < n && p[i] == 27) i++;
+            } else {
+                i++;
+            }
+            continue;
+        }
+        if (c == '\n') {
+            sl_push(out, sb_str(&line));
+            sb_clear(&line);
+        } else if (c == '\r') {
+            if (i + 1 < n && p[i + 1] != '\n') sb_clear(&line);
+        } else if (c == '\t') {
+            do sb_addc(&line, ' ');
+            while (line.len % 8);
+        } else if (c >= 0x20 && c != 0x7f) {
+            sb_addc(&line, (char)c);
+        }
+    }
+    if (line.len) sl_push(out, sb_str(&line));
+    sb_free(&line);
+}
+
+static int job_info_find(job_info_t *v, int n, int id)
+{
+    for (int i = 0; i < n; i++)
+        if (v[i].id == id) return i;
+    return -1;
+}
+
+/* a job's output, following its end while it runs; k stops it */
+static void view_job_output(int id)
+{
+    int top = 0, follow = 1;
+    for (;;) {
+        job_info_t *v = NULL;
+        int n = jobs_list(&v), i = job_info_find(v, n, id);
+        if (i < 0) {
+            jobs_list_free(v, n);
+            return;
+        }
+        /* the last 1 MiB is plenty for a screen */
+        size_t len = 0;
+        char *all = file_read(v[i].path, &len);
+        size_t from = len > (1u << 20) ? len - (1u << 20) : 0;
+        char *clean = u8_sanitize(all ? all + from : "", all ? len - from : 0);
+        free(all);
+        strlist lines;
+        sl_init(&lines);
+        term_lines(clean, strlen(clean), &lines);
+        free(clean);
+        int nl = (int)lines.n;
+
+        draw();
+        int w = COLS - 4, h = LINES - 2;
+        int y = 1, x = 2, rows = h - 4;
+        if (rows < 1) rows = 1;
+        if (follow) top = nl > rows ? nl - rows : 0;
+        if (top > (nl > rows ? nl - rows : 0)) top = nl > rows ? nl - rows : 0;
+        if (top < 0) top = 0;
+        for (int r = 0; r < h; r++) fill(y + r, x, w, sty(C_NORMAL));
+        box_u(y, x, h, w, sty(C_ACCENT));
+        char *title = xasprintf("job_%d  %s", id, v[i].cmd);
+        for (char *q = title; *q; q++)
+            if (*q == '\n' || *q == '\t') *q = ' ';
+        edge_text(y, x + 2, w - 4, sty(C_TITLE_FOCUS), title);
+        free(title);
+        for (int r = 0; r < rows && top + r < nl; r++)
+            put_str_ell(y + 2 + r, x + 2, w - 4, sty(C_NORMAL), lines.v[top + r]);
+        if (!nl) put_str(y + 2, x + 2, w - 4, sty(C_DIM), "(no output yet)");
+        if (nl > rows) draw_scroll_edge(y + 2, x + w - 1, rows, top, nl);
+        char d[32];
+        fmt_dur(d, sizeof(d), (v[i].running ? now_ms() : v[i].t1) - v[i].t0);
+        char *st = v[i].running ? xasprintf("running %s  k stop", d)
+                   : v[i].killed ? xasprintf("stopped after %s", d)
+                                 : xasprintf("exited with code %d after %s", v[i].code, d);
+        char *foot = xasprintf("%s  PgUp PgDn  q close", st);
+        edge_text_right(y + h - 1, x + w - 2, w - 4, sty(C_TITLE), foot);
+        free(foot);
+        free(st);
+        refresh();
+        int running = v[i].running;
+        jobs_list_free(v, n);
+        sl_free(&lines);
+
+        int k = ui_getkey(running ? 300 : 1000);
+        if (k < 0) {
+            wake_drain();
+            continue;
+        }
+        int maxtop = nl > rows ? nl - rows : 0;
+        switch (k) {
+        case KEY_UP:
+        case CTRL('p'): top = top > 0 ? top - 1 : 0; follow = 0; break;
+        case KEY_DOWN:
+        case CTRL('n'): top = top < maxtop ? top + 1 : maxtop; follow = top >= maxtop; break;
+        case KEY_PPAGE:
+        case KMETA | 'v': top = top > rows ? top - rows : 0; follow = 0; break;
+        case KEY_NPAGE:
+        case CTRL('v'): top = top + rows < maxtop ? top + rows : maxtop; follow = top >= maxtop; break;
+        case KEY_HOME:
+        case KMETA | '<': top = 0; follow = 0; break;
+        case KEY_END:
+        case KMETA | '>': follow = 1; break;
+        case KMOUSE: {
+            const mouse_ev *e = ui_last_mouse();
+            if (e->type == MB_WHEEL_UP) {
+                top = top > 3 ? top - 3 : 0;
+                follow = 0;
+            } else if (e->type == MB_WHEEL_DOWN) {
+                top = top + 3 < maxtop ? top + 3 : maxtop;
+                follow = top >= maxtop;
+            }
+            break;
+        }
+        case 'k':
+            if (running) {
+                job_stop_user(id);
+                message(0, "Stopped job_%d", id);
+            }
+            break;
+        case 'q':
+        case 27:
+        case CTRL('g'):
+        case '\r':
+            return;
+        default: break;
+        }
+    }
+}
+
+/* the jobs dialog: RET shows the output, k stops a job */
+static void cmd_jobs(void)
+{
+    int sel = -1;
+    for (;;) {
+        job_info_t *v = NULL;
+        int n = jobs_list(&v);
+        if (!n) {
+            jobs_list_free(v, n);
+            message(0, "No background jobs (bash run_in_background, or C-x & while a command runs)");
+            return;
+        }
+        if (sel < 0 || sel >= n) sel = n - 1;
+        char **items = xcalloc((size_t)n, sizeof(char *));
+        long long t = now_ms();
+        for (int i = 0; i < n; i++) {
+            char d[32];
+            fmt_dur(d, sizeof(d), (v[i].running ? t : v[i].t1) - v[i].t0);
+            char *st = v[i].running ? xasprintf("running %s", d)
+                       : v[i].killed ? xasprintf("stopped %s", d)
+                                     : xasprintf("exit %d %s", v[i].code, d);
+            items[i] = xasprintf("job_%-3d %-18s %s  (%s)", v[i].id, st, v[i].cmd, v[i].owner);
+            for (char *q = items[i]; *q; q++)
+                if (*q == '\n' || *q == '\t') *q = ' ';
+            free(st);
+        }
+        int r = menu_ex("Background jobs", items, n, &sel, NULL, "RET output  k stop  C-g close", "k");
+        int id = sel >= 0 && sel < n ? v[sel].id : -1, running = sel >= 0 && sel < n && v[sel].running;
+        for (int i = 0; i < n; i++) free(items[i]);
+        free(items);
+        jobs_list_free(v, n);
+        if (r < 0) return;
+        if (r == 1000 + 'k') {
+            if (running) {
+                job_stop_user(id);
+                message(0, "Stopped job_%d", id);
+            } else {
+                message(0, "job_%d has already ended", id);
+            }
+            continue;
+        }
+        view_job_output(id);
+    }
+}
+
+/* C-x &: the foreground command of the agent in view (or of any agent)
+ * goes on as a background job; the agent gets its output so far */
+static void background_command(void)
+{
+    agent_t *a = S.view && S.view->bash_fg > 0 ? S.view : NULL;
+    app_lock();
+    for (int i = 0; !a && i < A.nagents; i++)
+        if (A.agents[i]->bash_fg > 0) a = A.agents[i];
+    app_unlock();
+    if (!a) {
+        message(1, "No command is running in the foreground");
+        return;
+    }
+    a->bash_detach = 1;
+    message(0, "Moving the running command of %s to the background", a->name ? a->name : "the agent");
 }
 
 static void cmd_sessions(void)
@@ -2617,6 +2884,8 @@ static void run_command(const char *c)
     if (!c || !*c) return;
     if (!strcmp(c, "new-session") || !strcmp(c, "new")) new_session();
     else if (!strcmp(c, "sessions")) cmd_sessions();
+    else if (!strcmp(c, "jobs")) cmd_jobs();
+    else if (!strcmp(c, "background-command")) background_command();
     else if (!strcmp(c, "mode-single") || !strcmp(c, "single")) cmd_mode(MODE_SINGLE);
     else if (!strcmp(c, "mode-ensemble") || !strcmp(c, "ensemble")) cmd_mode(MODE_ENSEMBLE);
     else if (!strcmp(c, "mode-orchestra") || !strcmp(c, "orchestra")) cmd_mode(MODE_ORCHESTRA);
@@ -2795,19 +3064,15 @@ static int slash_command(const char *t)
     } else if (!strcmp(c, "model") || !strcmp(c, "endpoint")) {
         if (arg && *arg) {
             int k = conf_endpoint_index(arg);
-            if (k < 0) message(1, "No endpoint %s", arg);
-            else {
-                A.main->ep = &CF.eps[k];
-                CF.default_ep = k;
-                message(0, "The main agent now uses %s", arg);
-            }
+            if (k < 0 || CF.eps[k].removed) message(1, "No endpoint %s", arg);
+            else if (!main_use_endpoint(&CF.eps[k], 1, 0)) message(0, "The main agent stays on %s", arg);
         } else cmd_endpoint();
     } else if (!strcmp(c, "image") || !strcmp(c, "img")) {
         if (arg && *arg) attach_path(arg);
         else cmd_attach();
     } else if (!strcmp(c, "yolo") || !strcmp(c, "new") || !strcmp(c, "sessions") || !strcmp(c, "compact") ||
                !strcmp(c, "tools") || !strcmp(c, "help") || !strcmp(c, "quit") || !strcmp(c, "agents") ||
-               !strcmp(c, "cancel") || !strcmp(c, "settings") || !strcmp(c, "config")) {
+               !strcmp(c, "cancel") || !strcmp(c, "settings") || !strcmp(c, "config") || !strcmp(c, "jobs")) {
         run_command(!strcmp(c, "new") ? "new-session" : c);
     } else if (!strcmp(c, "exit")) {
         S.quit = 1;
@@ -3058,7 +3323,7 @@ static void in_complete(void)
     int is_path = word[0] == '@';
     if (word[0] == '/' && st == 0) {
         static const char *const sc[] = {"/mode", "/model", "/image", "/yolo", "/new", "/sessions", "/compact",
-                                         "/tools", "/agents", "/help", "/quit", "/cancel", "/settings", "/config"};
+                                         "/tools", "/agents", "/help", "/quit", "/cancel", "/settings", "/config", "/jobs"};
         for (size_t i = 0; i < ARRAY_LEN(sc); i++)
             if (str_starts(sc[i], word)) sl_push(&c, sc[i]);
     } else if (is_path) {
@@ -3602,6 +3867,8 @@ static void on_key(int k)
         case 't': cmd_tools(); break;
         case 's': cmd_sessions(); break;
         case 'n': new_session(); break;
+        case 'j': cmd_jobs(); break;
+        case '&': background_command(); break;
         case 'c': run_command("compact"); break;
         case '1': S.side = !S.side; break;
         case 'u': composer_key(CTRL('_')); break;
@@ -3777,6 +4044,19 @@ int app_run(void)
             S.cur = S.in.len;
             free(q);
             submit();
+        }
+        /* a job of the main agent ended while it was idle (or as its turn
+         * ended): it continues with the note, as if told */
+        if (!A.busy && A.job_wake) {
+            app_lock();
+            int go = A.main->inbox.n > 0 && !A.main->running && A.main->state != AS_CANCELLED &&
+                     (A.mode == MODE_SINGLE || A.mode == MODE_ORCHESTRA);
+            A.job_wake = 0;
+            app_unlock();
+            if (go) {
+                message(0, "A background job ended: the agent continues");
+                agent_start(A.main);
+            }
         }
         was_busy = A.busy;
         if (S.quit && A.busy) {

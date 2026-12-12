@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <regex.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -347,6 +348,7 @@ static char *tmpenv_of(toolctx_t *c)
 }
 
 static int start_job(toolctx_t *c, const char *cmd);
+static void adopt_job(toolctx_t *c, const char *cmd, proc_result *r, const char *cwdfile);
 
 static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
 {
@@ -377,9 +379,19 @@ static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
     const char **argv = shell_argv_env(script, tmpenv);
     proc_result r;
     const char *cwd = c->cwd && dir_exists(c->cwd) ? c->cwd : NULL;
-    int rc = proc_run(argv, cwd, NULL, timeout * 1000, 8u << 20, c->cancel, live_cb, c, &r);
+    agent_t *ag = c->agent;
+    if (ag) __sync_add_and_fetch(&ag->bash_fg, 1);
+    int rc = proc_run_ex(argv, cwd, NULL, timeout * 1000, 8u << 20, c->cancel, ag ? &ag->bash_detach : NULL,
+                         live_cb, c, &r);
+    if (ag && __sync_sub_and_fetch(&ag->bash_fg, 1) == 0) ag->bash_detach = 0;
     free(argv);
     free(script);
+    if (rc == 0 && r.detached) {
+        /* C-x &: it runs on as a job; the cwd file goes when it ends */
+        adopt_job(c, cmd, &r, fd >= 0 ? cwdfile : NULL);
+        proc_result_free(&r);
+        return 0;
+    }
     if (rc < 0) {
         tool_err(c, "%s", r.out ? r.out : "cannot start the shell");
         proc_result_free(&r);
@@ -460,23 +472,225 @@ typedef struct {
     pid_t pid;
     char *path; /* output file */
     char *cmd;
+    agent_t *owner; /* the agent that started it (agents are never freed) */
+    long long t0, t1;
     off_t off;  /* bytes already returned */
     int exited, code;
+    int killed; /* 1 by the agent (job_kill), 2 by the user */
 } job_t;
 
+/* jobs_mu is taken after app_lock, never the other way round: nothing here
+ * takes app_lock while holding it */
 static pthread_mutex_t jobs_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t jobs_cv = PTHREAD_COND_INITIALIZER; /* a job exited */
 static job_t *jobs;
 static int njobs, next_job = 1;
 
-static int start_job(toolctx_t *c, const char *cmd)
+/* under jobs_mu */
+static int job_index(int id)
 {
-    char *dir = xasprintf("%s/jobs", data_dir());
-    mkdir_p(dir);
+    for (int i = 0; i < njobs; i++)
+        if (jobs[i].id == id) return i;
+    return -1;
+}
+
+static int job_new_id(void)
+{
     pthread_mutex_lock(&jobs_mu);
     int id = next_job++;
     pthread_mutex_unlock(&jobs_mu);
+    return id;
+}
+
+static char *job_log_path(int id)
+{
+    char *dir = xasprintf("%s/jobs", data_dir());
+    mkdir_p(dir);
     char *path = xasprintf("%s/job_%d_%d.log", dir, (int)getpid(), id);
     free(dir);
+    return path;
+}
+
+static void job_fmt_dur(char *b, size_t n, long long ms)
+{
+    if (ms < 0) ms = 0;
+    if (ms < 60000) snprintf(b, n, "%lld s", ms / 1000);
+    else if (ms < 3600000) snprintf(b, n, "%lldm %02llds", ms / 60000, (ms / 1000) % 60);
+    else snprintf(b, n, "%lldh %02lldm", ms / 3600000, (ms / 60000) % 60);
+}
+
+/* the command on one line, shortened */
+static char *job_cmd_line(const char *cmd, int max)
+{
+    char *s = xstrdup(cmd ? cmd : "");
+    for (char *p = s; *p; p++)
+        if (*p == '\n' || *p == '\t' || *p == '\r') *p = ' ';
+    str_trim(s);
+    if ((int)strlen(s) > max) {
+        s[u8_fit(s, max - 3, NULL)] = 0;
+        char *t = xasprintf("%s...", s);
+        free(s);
+        s = t;
+    }
+    return s;
+}
+
+/* the last lines of p[0, n): at most maxl lines and maxb bytes */
+static char *tail_lines(const char *p, size_t n, int maxl, size_t maxb)
+{
+    while (n && p[n - 1] == '\n') n--;
+    size_t start = n > maxb ? n - maxb : 0;
+    while (start < n && start > 0 && ((unsigned char)p[start] & 0xc0) == 0x80) start++;
+    int lines = 0;
+    for (size_t i = n; i > start; i--)
+        if (p[i - 1] == '\n' && ++lines >= maxl) {
+            start = i;
+            break;
+        }
+    return u8_sanitize(p + start, n - start);
+}
+
+/* tell the agent that started a job that it ended: a note before its next
+ * request, and for the main agent, idle or about to be, a new turn (the UI
+ * starts it; A.job_wake) */
+static void job_notify(int id)
+{
+    pthread_mutex_lock(&jobs_mu);
+    int i = job_index(id);
+    if (i < 0 || jobs[i].killed == 1) {
+        /* the agent stopped it itself and was told so */
+        pthread_mutex_unlock(&jobs_mu);
+        return;
+    }
+    agent_t *o = jobs[i].owner;
+    char *cmd = job_cmd_line(jobs[i].cmd, 80);
+    char *path = xstrdup(jobs[i].path);
+    off_t off = jobs[i].off;
+    int code = jobs[i].code, killed = jobs[i].killed;
+    long long dur = jobs[i].t1 - jobs[i].t0;
+    pthread_mutex_unlock(&jobs_mu);
+
+    size_t len = 0;
+    char *all = file_read(path, &len);
+    size_t unread = all && (size_t)off < len ? len - (size_t)off : 0;
+    strbuf b;
+    sb_init(&b);
+    char d[32];
+    job_fmt_dur(d, sizeof(d), dur);
+    if (killed == 2) sb_printf(&b, "Background job job_%d (%s) was stopped by the user after %s.", id, cmd, d);
+    else sb_printf(&b, "Background job job_%d (%s) exited with code %d after %s.", id, cmd, code, d);
+    if (unread) {
+        char *t = tail_lines(all + off, unread, 12, 1500);
+        sb_printf(&b, " It wrote %zu bytes you have not read; the last lines:\n%s\n(job_output with job_id=job_%d "
+                      "reads all of it.)",
+                  unread, t, id);
+        free(t);
+    } else {
+        sb_add(&b, " It wrote nothing you have not read.");
+    }
+    free(all);
+    free(path);
+    free(cmd);
+
+    app_lock();
+    int listed = 0;
+    for (int k = 0; k < A.nagents; k++)
+        if (A.agents[k] == o) listed = 1;
+    if (!A.quitting && listed && o) {
+        if (o == A.main || o->running) {
+            sl_push(&o->inbox, b.s);
+            if (o == A.main) A.job_wake = 1;
+        } else if (A.main) {
+            /* a subagent that has finished: its parent conversation hears it */
+            char *t = xasprintf("%s (It was started by %s, which has finished.)", b.s, o->name ? o->name : "a subagent");
+            sl_push(&A.main->inbox, t);
+            free(t);
+        }
+    }
+    app_unlock();
+    app_wake();
+    sb_free(&b);
+}
+
+typedef struct {
+    int id;
+    pid_t pid;
+    int fd;        /* output still to copy into the log, or -1 */
+    char *path;
+    char *cwdfile; /* removed when it ends */
+} watch_arg;
+
+/* the only place that waits for a job: it copies output (a command moved to
+ * the background), reaps the process, and tells its agent */
+static void *job_watch(void *p)
+{
+    watch_arg *w = p;
+    if (w->fd >= 0) {
+        int ofd = open(w->path, O_WRONLY | O_APPEND | O_CLOEXEC);
+        char buf[16384];
+        for (;;) {
+            ssize_t n = read(w->fd, buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            if (ofd >= 0 && write(ofd, buf, (size_t)n) < 0) {
+                close(ofd);
+                ofd = -1;
+            }
+        }
+        if (ofd >= 0) close(ofd);
+        close(w->fd);
+    }
+    int st = 0;
+    pid_t r;
+    while ((r = waitpid(w->pid, &st, 0)) < 0 && errno == EINTR) {}
+    int code = r == w->pid ? (WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 1) : -1;
+    if (w->cwdfile) unlink(w->cwdfile);
+    pthread_mutex_lock(&jobs_mu);
+    int i = job_index(w->id);
+    if (i >= 0) {
+        jobs[i].exited = 1;
+        jobs[i].code = code;
+        jobs[i].t1 = now_ms();
+    }
+    pthread_cond_broadcast(&jobs_cv);
+    pthread_mutex_unlock(&jobs_mu);
+    job_notify(w->id);
+    free(w->cwdfile);
+    free(w->path);
+    free(w);
+    return NULL;
+}
+
+/* a running process becomes job id; takes path and cwdfile */
+static void job_add(int id, agent_t *owner, const char *cmd, pid_t pid, int fd, char *path, char *cwdfile,
+                    off_t off)
+{
+    pthread_mutex_lock(&jobs_mu);
+    jobs = xrealloc(jobs, (size_t)(njobs + 1) * sizeof(job_t));
+    jobs[njobs++] = (job_t){.id = id, .pid = pid, .path = path, .cmd = xstrdup(cmd), .owner = owner,
+                            .t0 = now_ms(), .off = off};
+    pthread_mutex_unlock(&jobs_mu);
+    watch_arg *w = xcalloc(1, sizeof(*w));
+    *w = (watch_arg){id, pid, fd, xstrdup(path), cwdfile};
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    if (pthread_create(&th, &at, job_watch, w) != 0) {
+        /* no watcher: the job is never reaped, and the log says why */
+        logmsg("job_%d: cannot start its watcher thread: %s", id, strerror(errno));
+        if (fd >= 0) close(fd);
+        free(w->cwdfile);
+        free(w->path);
+        free(w);
+    }
+    pthread_attr_destroy(&at);
+}
+
+static int start_job(toolctx_t *c, const char *cmd)
+{
+    int id = job_new_id();
+    char *path = job_log_path(id);
     int ofd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (ofd < 0) {
         tool_err(c, "cannot create the output file %s: %s", path, strerror(errno));
@@ -512,11 +726,9 @@ static int start_job(toolctx_t *c, const char *cmd)
     setpgid(pid, pid);
     close(ofd);
     free(argv);
-    pthread_mutex_lock(&jobs_mu);
-    jobs = xrealloc(jobs, (size_t)(njobs + 1) * sizeof(job_t));
-    jobs[njobs++] = (job_t){.id = id, .pid = pid, .path = path, .cmd = xstrdup(cmd)};
-    pthread_mutex_unlock(&jobs_mu);
-    tool_out(c, "Started job job_%d (pid %d). Use job_output with job_id=job_%d to read its output.",
+    job_add(id, c->agent, cmd, pid, -1, path, NULL, 0);
+    tool_out(c, "Started job job_%d (pid %d). You are told when it exits, so there is no need to poll; "
+                "job_output with job_id=job_%d reads its output meanwhile.",
              id, (int)pid, id);
     free(c->display);
     c->display = xasprintf("background job job_%d (pid %d)", id, (int)pid);
@@ -524,22 +736,36 @@ static int start_job(toolctx_t *c, const char *cmd)
     return 0;
 }
 
-/* under jobs_mu */
-static void job_reap(job_t *j)
+/* a foreground command the user moved to the background (proc_run_ex
+ * handed it over in r): it becomes a job, its output so far already seen */
+static void adopt_job(toolctx_t *c, const char *cmd, proc_result *r, const char *cwdfile)
 {
-    if (j->exited) return;
-    int st;
-    pid_t r = waitpid(j->pid, &st, WNOHANG);
-    if (r == j->pid) {
-        j->exited = 1;
-        j->code = WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 1;
-    } else if (r < 0 && errno == ECHILD) {
-        j->exited = 1;
-        j->code = -1;
+    int id = job_new_id();
+    char *path = job_log_path(id);
+    int ofd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (ofd >= 0) {
+        if (r->len && write(ofd, r->out, r->len) < 0) {}
+        close(ofd);
     }
+    job_add(id, c->agent, cmd, (pid_t)r->pid, r->fd, path, cwdfile ? xstrdup(cwdfile) : NULL, (off_t)r->len);
+    r->fd = -1;
+    char *body = str_truncate_middle(r->out ? r->out : "", out_max());
+    strbuf o;
+    sb_init(&o);
+    sb_add(&o, body);
+    if (o.len && o.s[o.len - 1] != '\n') sb_addc(&o, '\n');
+    sb_printf(&o, "[the user moved this command to the background while it ran: it is job_%d now. You are told "
+                  "when it exits; job_output with job_id=job_%d reads its new output meanwhile]",
+              id, id);
+    sb_add(&c->out, sb_str(&o));
+    free(c->display);
+    c->display = sb_steal(&o);
+    c->display_kind = DK_TEXT;
+    free(body);
 }
 
-/* index of the job named by the arguments, -1 if none (under jobs_mu) */
+/* the job named by the arguments: its index, -1 if unknown, -2 if none was
+ * named (under jobs_mu) */
 static int job_find(json_object *args)
 {
     static const char *const k[] = {"job_id", "id", "job", "shell_id", "bash_id", NULL};
@@ -551,10 +777,9 @@ static int job_find(json_object *args)
         if (*p) id = strtol(p, NULL, 10);
     } else {
         id = (long)jint(args, "job_id", -1);
+        if (id < 0) return -2;
     }
-    for (int i = 0; i < njobs; i++)
-        if (jobs[i].id == id) return i;
-    return -1;
+    return job_index((int)id);
 }
 
 static char *job_sum(json_object *args, tool_t *t)
@@ -562,6 +787,7 @@ static char *job_sum(json_object *args, tool_t *t)
     (void)t;
     static const char *const k[] = {"job_id", "id", "job", "shell_id", NULL};
     const char *s = targ(args, k);
+    if (!s && jint(args, "job_id", -1) < 0) return xstrdup("all jobs");
     return s ? xstrdup(s) : xasprintf("job_%lld", jint(args, "job_id", 0));
 }
 
@@ -571,22 +797,110 @@ static off_t file_size(const char *p)
     return stat(p, &st) == 0 ? st.st_size : 0;
 }
 
+/* wait until job id has exited, at most ms; 1 if it has */
+static int job_wait_exit(int id, int ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000;
+    if (ts.tv_nsec >= 1000000000) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000;
+    }
+    pthread_mutex_lock(&jobs_mu);
+    int i, gone = 0;
+    while ((i = job_index(id)) >= 0 && !(gone = jobs[i].exited))
+        if (pthread_cond_timedwait(&jobs_cv, &jobs_mu, &ts) == ETIMEDOUT) break;
+    if (i >= 0) gone = jobs[i].exited;
+    pthread_mutex_unlock(&jobs_mu);
+    return gone;
+}
+
+/* all jobs, one line each (job_output without a job id) */
+static int job_list_run(toolctx_t *c)
+{
+    strbuf o;
+    sb_init(&o);
+    long long t = now_ms();
+    pthread_mutex_lock(&jobs_mu);
+    for (int i = 0; i < njobs; i++) {
+        job_t *j = &jobs[i];
+        char d[32];
+        job_fmt_dur(d, sizeof(d), (j->exited ? j->t1 : t) - j->t0);
+        char *cmd = job_cmd_line(j->cmd, 100);
+        off_t unread = file_size(j->path) - j->off;
+        if (j->exited)
+            sb_printf(&o, "job_%d  exited with code %d after %s", j->id, j->code, d);
+        else
+            sb_printf(&o, "job_%d  running for %s", j->id, d);
+        if (unread > 0) sb_printf(&o, ", %lld bytes unread", (long long)unread);
+        sb_printf(&o, "  %s", cmd);
+        if (j->owner && j->owner != c->agent && j->owner->name) sb_printf(&o, "  (started by %s)", j->owner->name);
+        sb_addc(&o, '\n');
+        free(cmd);
+    }
+    pthread_mutex_unlock(&jobs_mu);
+    if (!o.len) sb_add(&o, "No background jobs.\n");
+    while (o.len && o.s[o.len - 1] == '\n') o.s[--o.len] = 0;
+    sb_add(&c->out, sb_str(&o));
+    free(c->display);
+    c->display = sb_steal(&o);
+    c->display_kind = DK_TEXT;
+    return 0;
+}
+
+/* the lines of text that match re (all when re is NULL) */
+static char *filter_lines(const char *text, regex_t *re)
+{
+    if (!re) return xstrdup(text);
+    strbuf b;
+    sb_init(&b);
+    const char *p = text;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        char *line = xstrndup(p, n);
+        if (regexec(re, line, 0, NULL, 0) == 0) sb_printf(&b, "%s\n", line);
+        free(line);
+        p += n + (e ? 1 : 0);
+    }
+    return sb_steal(&b);
+}
+
 static int job_output_run(toolctx_t *c, json_object *args, tool_t *t)
 {
     (void)t;
+    regex_t re;
+    int have_re = 0;
+    const char *flt = jstr(args, "filter");
+    if (!str_empty(flt)) {
+        int e = regcomp(&re, flt, REG_EXTENDED | REG_NOSUB);
+        if (e) {
+            char msg[256];
+            regerror(e, &re, msg, sizeof(msg));
+            tool_err(c, "filter is not a valid regular expression: %s", msg);
+            return -1;
+        }
+        have_re = 1;
+    }
     pthread_mutex_lock(&jobs_mu);
     int i = job_find(args);
+    if (i == -2) {
+        pthread_mutex_unlock(&jobs_mu);
+        if (have_re) regfree(&re);
+        return job_list_run(c);
+    }
     if (i < 0) {
         strbuf known;
         sb_init(&known);
         for (int k = 0; k < njobs; k++) sb_printf(&known, "%sjob_%d", k ? ", " : "", jobs[k].id);
         pthread_mutex_unlock(&jobs_mu);
-        tool_err(c, "unknown job id%s%s", known.len ? "; known jobs: " : " (no jobs started)",
-                 sb_str(&known));
+        if (have_re) regfree(&re);
+        tool_err(c, "unknown job id%s%s", known.len ? "; known jobs: " : " (no jobs started)", sb_str(&known));
         sb_free(&known);
         return -1;
     }
-    job_reap(&jobs[i]);
     char *path = xstrdup(jobs[i].path);
     off_t off = jobs[i].off;
     int id = jobs[i].id;
@@ -596,16 +910,11 @@ static int job_output_run(toolctx_t *c, json_object *args, tool_t *t)
     long long wait_s = jint(args, "wait", 0);
     if (wait_s > 600) wait_s = 600;
     long long until = now_ms() + wait_s * 1000;
-    while (!exited && wait_s > 0 && now_ms() < until && !(c->cancel && *c->cancel) &&
-           file_size(path) <= off) {
-        struct timespec ts = {0, 200 * 1000000};
-        nanosleep(&ts, NULL);
+    while (!exited && wait_s > 0 && now_ms() < until && !(c->cancel && *c->cancel) && file_size(path) <= off) {
+        job_wait_exit(id, 200);
         pthread_mutex_lock(&jobs_mu);
-        i = job_find(args);
-        if (i >= 0) {
-            job_reap(&jobs[i]);
-            exited = jobs[i].exited;
-        }
+        i = job_index(id);
+        if (i >= 0) exited = jobs[i].exited;
         pthread_mutex_unlock(&jobs_mu);
     }
 
@@ -616,25 +925,26 @@ static int job_output_run(toolctx_t *c, json_object *args, tool_t *t)
     free(all);
 
     pthread_mutex_lock(&jobs_mu);
-    i = job_find(args);
+    i = job_index(id);
     int code = 0;
     if (i >= 0) {
         jobs[i].off = (off_t)len > off ? (off_t)len : off;
-        job_reap(&jobs[i]);
         exited = jobs[i].exited;
         code = jobs[i].code;
     }
     pthread_mutex_unlock(&jobs_mu);
 
+    char *shown = text ? filter_lines(text, have_re ? &re : NULL) : NULL;
+    if (have_re) regfree(&re);
     strbuf o;
     sb_init(&o);
-    if (text && *text) {
-        char *tr = str_truncate_middle(text, out_max());
+    if (shown && *shown) {
+        char *tr = str_truncate_middle(shown, out_max());
         sb_add(&o, tr);
         free(tr);
         if (o.s[o.len - 1] != '\n') sb_addc(&o, '\n');
     } else {
-        sb_add(&o, "(no new output)\n");
+        sb_add(&o, text && *text && have_re ? "(no new line matches the filter)\n" : "(no new output)\n");
     }
     if (exited) sb_printf(&o, "[job_%d exited with code %d]", id, code);
     else sb_printf(&o, "[job_%d running]", id);
@@ -642,14 +952,36 @@ static int job_output_run(toolctx_t *c, json_object *args, tool_t *t)
     free(c->display);
     c->display = sb_steal(&o);
     c->display_kind = DK_TEXT;
+    free(shown);
     free(text);
     free(path);
     return 0;
 }
 
-static void kill_group(pid_t pid)
+/* stop job id: SIGTERM to its group, SIGKILL after grace_ms; by: 1 the
+ * agent, 2 the user. 1 if it was running, 0 if it had ended, -1 unknown */
+static int job_stop(int id, int by, int grace_ms)
 {
+    pthread_mutex_lock(&jobs_mu);
+    int i = job_index(id);
+    if (i < 0) {
+        pthread_mutex_unlock(&jobs_mu);
+        return -1;
+    }
+    if (jobs[i].exited) {
+        pthread_mutex_unlock(&jobs_mu);
+        return 0;
+    }
+    pid_t pid = jobs[i].pid;
+    jobs[i].killed = by;
+    pthread_mutex_unlock(&jobs_mu);
     if (kill(-pid, SIGTERM) < 0) kill(pid, SIGTERM);
+    if (!job_wait_exit(id, grace_ms)) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        if (by == 1) job_wait_exit(id, 2000);
+    }
+    return 1;
 }
 
 static int job_kill_run(toolctx_t *c, json_object *args, tool_t *t)
@@ -657,66 +989,87 @@ static int job_kill_run(toolctx_t *c, json_object *args, tool_t *t)
     (void)t;
     pthread_mutex_lock(&jobs_mu);
     int i = job_find(args);
-    if (i < 0) {
-        pthread_mutex_unlock(&jobs_mu);
+    int id = i >= 0 ? jobs[i].id : -1, code = i >= 0 ? jobs[i].code : 0;
+    pthread_mutex_unlock(&jobs_mu);
+    int r = id < 0 ? -1 : job_stop(id, 1, 2000);
+    if (r < 0) {
         tool_err(c, "unknown job id");
         return -1;
     }
-    job_reap(&jobs[i]);
-    if (jobs[i].exited) {
-        tool_out(c, "job_%d had already exited with code %d", jobs[i].id, jobs[i].code);
-        pthread_mutex_unlock(&jobs_mu);
-        return 0;
-    }
-    pid_t pid = jobs[i].pid;
-    int id = jobs[i].id;
-    pthread_mutex_unlock(&jobs_mu);
-    kill_group(pid);
-    long long until = now_ms() + 2000;
-    int gone = 0;
-    while (now_ms() < until) {
-        pthread_mutex_lock(&jobs_mu);
-        i = job_find(args);
-        if (i >= 0) {
-            job_reap(&jobs[i]);
-            gone = jobs[i].exited;
-        }
-        pthread_mutex_unlock(&jobs_mu);
-        if (gone) break;
-        struct timespec ts = {0, 50 * 1000000};
-        nanosleep(&ts, NULL);
-    }
-    if (!gone) {
-        kill(-pid, SIGKILL);
-        kill(pid, SIGKILL);
-        pthread_mutex_lock(&jobs_mu);
-        i = job_find(args);
-        if (i >= 0) {
-            int st;
-            if (waitpid(pid, &st, 0) == pid) {
-                jobs[i].exited = 1;
-                jobs[i].code = 128 + SIGKILL;
-            }
-        }
-        pthread_mutex_unlock(&jobs_mu);
-    }
-    tool_out(c, "job_%d killed", id);
+    if (r == 0) tool_out(c, "job_%d had already exited with code %d", id, code);
+    else tool_out(c, "job_%d killed", id);
     return 0;
+}
+
+int job_stop_user(int id) { return job_stop(id, 2, 1000); }
+
+int jobs_running(void)
+{
+    int n = 0;
+    pthread_mutex_lock(&jobs_mu);
+    for (int i = 0; i < njobs; i++) n += !jobs[i].exited;
+    pthread_mutex_unlock(&jobs_mu);
+    return n;
+}
+
+int jobs_list(job_info_t **out)
+{
+    pthread_mutex_lock(&jobs_mu);
+    job_info_t *v = xcalloc((size_t)(njobs ? njobs : 1), sizeof(job_info_t));
+    for (int i = 0; i < njobs; i++) {
+        job_t *j = &jobs[i];
+        v[i] = (job_info_t){.id = j->id, .pid = (int)j->pid, .running = !j->exited, .code = j->code,
+                            .killed = j->killed, .t0 = j->t0, .t1 = j->t1, .bytes = (long long)file_size(j->path),
+                            .cmd = xstrdup(j->cmd), .owner = xstrdup(j->owner && j->owner->name ? j->owner->name : ""),
+                            .path = xstrdup(j->path)};
+    }
+    int n = njobs;
+    pthread_mutex_unlock(&jobs_mu);
+    *out = v;
+    return n;
+}
+
+void jobs_list_free(job_info_t *v, int n)
+{
+    for (int i = 0; i < n; i++) {
+        free(v[i].cmd);
+        free(v[i].owner);
+        free(v[i].path);
+    }
+    free(v);
 }
 
 void jobs_kill_all(void)
 {
     pthread_mutex_lock(&jobs_mu);
-    for (int i = 0; i < njobs; i++) {
-        job_reap(&jobs[i]);
+    for (int i = 0; i < njobs; i++)
         if (!jobs[i].exited) {
+            jobs[i].killed = 1;
             kill(-jobs[i].pid, SIGKILL);
             kill(jobs[i].pid, SIGKILL);
-            waitpid(jobs[i].pid, NULL, 0);
-            jobs[i].exited = 1;
         }
-        unlink(jobs[i].path);
+    pthread_mutex_unlock(&jobs_mu);
+    /* the watchers reap them; give them a moment */
+    long long until = now_ms() + 1000;
+    for (;;) {
+        pthread_mutex_lock(&jobs_mu);
+        int left = 0;
+        for (int i = 0; i < njobs; i++) left += !jobs[i].exited;
+        pthread_mutex_unlock(&jobs_mu);
+        if (!left || now_ms() > until) break;
+        struct timespec ts = {0, 20 * 1000000};
+        nanosleep(&ts, NULL);
     }
+    /* a watcher still finishing finds no job and leaves */
+    pthread_mutex_lock(&jobs_mu);
+    for (int i = 0; i < njobs; i++) {
+        unlink(jobs[i].path);
+        free(jobs[i].path);
+        free(jobs[i].cmd);
+    }
+    free(jobs);
+    jobs = NULL;
+    njobs = 0;
     pthread_mutex_unlock(&jobs_mu);
 }
 
@@ -729,8 +1082,9 @@ static const char bash_desc[] =
     "The working directory persists between calls (cd works). stdin is closed, so "
     "interactive programs fail: pass flags like -y, avoid editors and pagers. "
     "Prefer the dedicated tools for files: view to read, edit/write to change, "
-    "grep/glob/ls to search. Quote paths with spaces. Use run_in_background for servers "
-    "and other long-running commands, then job_output to read their output.";
+    "grep/glob/ls to search. Quote paths with spaces. Use run_in_background for servers, "
+    "watchers and other long-running commands: you are told when a background job exits, "
+    "and job_output reads its output meanwhile.";
 
 static const char bash_schema[] =
     "{\"type\":\"object\",\"properties\":{"
@@ -742,9 +1096,10 @@ static const char bash_schema[] =
 
 static const char job_output_schema[] =
     "{\"type\":\"object\",\"properties\":{"
-    "\"job_id\":{\"type\":\"string\",\"description\":\"The job id, e.g. job_1.\"},"
-    "\"wait\":{\"type\":\"integer\",\"description\":\"Seconds to wait for new output or the end of the job (default 0).\"}"
-    "},\"required\":[\"job_id\"]}";
+    "\"job_id\":{\"type\":\"string\",\"description\":\"The job id, e.g. job_1. Leave it out to list all jobs.\"},"
+    "\"wait\":{\"type\":\"integer\",\"description\":\"Seconds to wait for new output or the end of the job (default 0).\"},"
+    "\"filter\":{\"type\":\"string\",\"description\":\"Only the new lines that match this regular expression (POSIX extended); the others are skipped too.\"}"
+    "}}";
 
 static const char job_kill_schema[] =
     "{\"type\":\"object\",\"properties\":{"
@@ -755,8 +1110,9 @@ void tools_sh_register(void)
 {
     tools_register(tool_new("bash", bash_desc, bash_schema, 0, bash_run, bash_summary));
     tools_register(tool_new("job_output",
-                            "Read the new output of a background job started with bash "
-                            "run_in_background, and whether it is still running.",
+                            "Read the new output of a background job (bash run_in_background, or a "
+                            "command the user moved to the background), and whether it is still "
+                            "running; without job_id, list all jobs. You are told when a job exits.",
                             job_output_schema, T_READONLY, job_output_run, job_sum));
     tools_register(tool_new("job_kill", "Stop a background job started with bash run_in_background.",
                             job_kill_schema, 0, job_kill_run, job_sum));

@@ -121,6 +121,20 @@ int claims_check(agent_t *a, const char *abs_path, char **why);
 
 /* end the background jobs of the bash tool (at exit) */
 void jobs_kill_all(void);
+
+/* background jobs, for the UI */
+typedef struct {
+    int id, pid, running, code;
+    int killed; /* 1 by the agent, 2 by the user */
+    long long t0, t1, bytes;
+    char *cmd, *owner, *path;
+} job_info_t;
+int jobs_list(job_info_t **out); /* all jobs, oldest first; free with jobs_list_free */
+void jobs_list_free(job_info_t *v, int n);
+int jobs_running(void);
+/* stop a job for the user (SIGTERM, then SIGKILL after a second): 1 if it
+ * was running, 0 if it had ended, -1 if there is no such job */
+int job_stop_user(int id);
 /* HTML to Markdown-ish text for the fetch tool (tools_web.c) */
 char *html_to_markdown(const char *html, const char *base_url);
 

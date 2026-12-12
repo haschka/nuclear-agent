@@ -237,6 +237,7 @@ int main(int argc, char **argv)
         if (prompt.len) orch_submit(prompt.s, imgs, nimgs);
         rc = app_run();
     }
+    sb_free(&prompt);
     session_save();
     jobs_kill_all();
     mcp_stop_all();

@@ -130,6 +130,8 @@ typedef struct agent {
     int steps;           /* model calls in the current turn */
     /* control */
     volatile int cancel; /* set by the UI: stop the current turn */
+    volatile int bash_fg;     /* bash commands running in the foreground */
+    volatile int bash_detach; /* set by the UI: move them to the background */
     int running;         /* a thread works for it */
     pthread_t th;
     pthread_cond_t done_cv; /* signalled when running drops to 0 */
@@ -190,6 +192,7 @@ typedef struct {
     pthread_cond_t perm_cv;
     int quitting;
     int headless;        /* no UI: permissions are refused unless yolo */
+    int job_wake;        /* a job of the main agent ended: continue it when idle */
     /* ensemble / orchestra bookkeeping (orchestra.c) */
     void *orch;
 } app_t;

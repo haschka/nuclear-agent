@@ -155,6 +155,11 @@ typedef struct {
     int truncated; /* more output than max_out (the rest was discarded) */
     char *out;     /* stdout and stderr interleaved, NUL terminated */
     size_t len;
+    /* proc_run_ex only: the child was left running when *detach became set;
+     * the caller owns pid (to wait for) and fd (the rest of its output) */
+    int detached;
+    int pid;
+    int fd;
 } proc_result;
 /* run argv (searched in PATH) in cwd with input on stdin (NULL: /dev/null),
  * in its own process group; kills the group on timeout (ms, 0 = none) or
@@ -164,6 +169,12 @@ typedef struct {
 int proc_run(const char *const argv[], const char *cwd, const char *input, int timeout_ms,
              size_t max_out, volatile int *cancel,
              void (*on_out)(void *ud, const char *s, size_t n), void *ud, proc_result *r);
+/* proc_run, and when *detach (if set) becomes non-zero the child is left
+ * running and handed over in r (detached, pid, fd); r->out holds the output
+ * so far */
+int proc_run_ex(const char *const argv[], const char *cwd, const char *input, int timeout_ms,
+                size_t max_out, volatile int *cancel, volatile int *detach,
+                void (*on_out)(void *ud, const char *s, size_t n), void *ud, proc_result *r);
 void proc_result_free(proc_result *r);
 
 /* ---- log --------------------------------------------------------------- */

@@ -1055,7 +1055,15 @@ int proc_run(const char *const argv[], const char *cwd, const char *input, int t
              size_t max_out, volatile int *cancel,
              void (*on_out)(void *ud, const char *s, size_t n), void *ud, proc_result *r)
 {
+    return proc_run_ex(argv, cwd, input, timeout_ms, max_out, cancel, NULL, on_out, ud, r);
+}
+
+int proc_run_ex(const char *const argv[], const char *cwd, const char *input, int timeout_ms,
+                size_t max_out, volatile int *cancel, volatile int *detach,
+                void (*on_out)(void *ud, const char *s, size_t n), void *ud, proc_result *r)
+{
     memset(r, 0, sizeof(*r));
+    r->fd = -1;
     int out[2], in[2] = {-1, -1};
     if (pipe2(out, O_CLOEXEC) < 0) {
         r->out = xasprintf("pipe: %s", strerror(errno));
@@ -1170,6 +1178,18 @@ int proc_run(const char *const argv[], const char *cwd, const char *input, int t
                     r->truncated = 1;
                 }
             }
+        }
+        if (!killed && detach && *detach) {
+            /* handed over running: no wait, the group lives on */
+            if (input) close(in[1]);
+            r->detached = 1;
+            r->pid = pid;
+            r->fd = out[0];
+            char *clean = u8_sanitize(b.s ? b.s : "", b.len);
+            sb_free(&b);
+            r->out = clean;
+            r->len = strlen(clean);
+            return 0;
         }
         if (!killed && cancel && *cancel) {
             r->cancelled = 1;

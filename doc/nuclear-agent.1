@@ -190,6 +190,8 @@ C\-x t	switch tools on/off for this session
 C\-x s	sessions
 C\-x n	a new session
 C\-x c	compact the conversation
+C\-x j	background jobs: list, live output, stop (k)
+C\-x &	move the running command to the background
 F3	settings: endpoints and teams
 C\-x 1	side pane on/off
 M\-x	all commands, with completion
@@ -215,7 +217,7 @@ the endpoint of the main agent.
 .BI /image " FILE"
 attach an image.
 .TQ
-.B /yolo /new /sessions /compact /tools /agents /help
+.B /yolo /new /sessions /compact /tools /agents /jobs /help
 .TQ
 .B /skills
 list the skills.
@@ -565,7 +567,10 @@ whitespace-tolerantly and show a diff.
 find files and code (ripgrep when installed).
 .TP
 .B bash, job_output, job_kill
-run commands (the working directory persists), background jobs.
+run commands (the working directory persists), background jobs. The agent
+that started a job is told when it ends; an idle main agent continues on
+its own. job_output without a job id lists the jobs, and its filter keeps
+only the lines that match a regular expression.
 .TP
 .B fetch, download, web_search, sourcegraph
 the web.

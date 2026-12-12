@@ -619,7 +619,7 @@ tools on and off for the session.
 | `write`, `edit`, `multiedit` | change files; a diff is shown for approval; whitespace-tolerant matching |
 | `ls`, `glob`, `grep` | find files and code (ripgrep when installed) |
 | `bash` | run commands; the working directory persists; live output; background jobs |
-| `job_output`, `job_kill` | background jobs |
+| `job_output`, `job_kill` | background jobs: read new output (optionally only lines matching a regex), list all jobs, stop one |
 | `fetch`, `download`, `web_search`, `sourcegraph` | the web |
 | `agent`, `agentic_fetch` | subagents (research; in orchestra mode on other endpoints) |
 | `todos` | a task list shown in the side pane |
@@ -703,6 +703,8 @@ like any other.
 | `C-x t` | tools on/off (the filter) |
 | `C-x s` / `C-x n` | sessions / new session |
 | `C-x c` | compact the conversation |
+| `C-x j` | background jobs: list, live output, stop (`k`) |
+| `C-x &` | move the running command to the background |
 | `C-x 1` | side pane |
 | `M-x` | all commands |
 | `F1` | help, `F2` mouse on/off, `C-l` redraw, `C-x C-c` quit |
@@ -712,7 +714,18 @@ line), middle click pastes it into the input, right click copies a whole
 message, clicking a tool or thinking header folds it, the wheel scrolls.
 
 Slash commands: `/mode ensemble`, `/model qe`, `/image shot.png`, `/yolo`,
-`/new`, `/sessions`, `/compact`, `/tools`, `/agents`, `/help`.
+`/new`, `/sessions`, `/compact`, `/tools`, `/agents`, `/jobs`, `/help`.
+
+### Background jobs
+
+`bash` with `run_in_background` starts a job; a command already running
+in the foreground becomes one with `C-x &` (the model gets its output so
+far). Running jobs and those that ended in the last two minutes are in
+the side pane; `C-x j` lists them all, shows a job's output live and
+stops one. When a job ends, the agent that started it is told (exit
+code, run time, its last unread lines) before its next request; if that
+is the main agent and it is idle, it continues on its own, as after a
+message (not after you cancelled it). Jobs end with the program.
 
 ## Design notes and references
 
