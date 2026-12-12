@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="500" viewBox="0 0 860 500" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="13">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#66ccff"/>
+    </marker>
+    <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#ffcc66"/>
+    </marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#77dd99"/>
+    </marker>
+  </defs>
+  <rect width="860" height="500" fill="#000"/>
+  <text x="20" y="30" fill="#66ccff" font-size="16" font-weight="bold">orchestra: a master delegates to subagents on other endpoints</text>
+
+  <!-- user -->
+  <rect x="20" y="80" width="140" height="56" rx="6" fill="#202020" stroke="#bea0ff"/>
+  <text x="90" y="104" fill="#e6e6e6" text-anchor="middle">you</text>
+  <text x="90" y="122" fill="#8a8a8a" text-anchor="middle">message, images</text>
+
+  <!-- master -->
+  <rect x="240" y="60" width="380" height="104" rx="6" fill="#202020" stroke="#66ccff" stroke-width="2"/>
+  <text x="430" y="84" fill="#66ccff" text-anchor="middle">master on orchestra.master (a40-80)</text>
+  <text x="430" y="104" fill="#e6e6e6" text-anchor="middle">plan (todos), start, wait, replan</text>
+  <text x="430" y="122" fill="#e6e6e6" text-anchor="middle">agent(prompt, endpoint, files), wait</text>
+  <text x="430" y="142" fill="#8a8a8a" text-anchor="middle">tool lists the workers' descriptions</text>
+  <line x1="160" y1="108" x2="236" y2="108" stroke="#bea0ff" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- fan out -->
+  <text x="545" y="192" fill="#ffcc66">agent: starts one in the</text>
+  <text x="545" y="210" fill="#ffcc66">background, returns at once</text>
+  <text x="545" y="246" fill="#8a8a8a">(max_parallel)</text>
+  <path d="M330 164 L330 225 L170 225 L170 256" fill="none" stroke="#ffcc66" stroke-width="2" marker-end="url(#w)"/>
+  <line x1="430" y1="164" x2="430" y2="256" stroke="#ffcc66" stroke-width="2" marker-end="url(#w)"/>
+  <path d="M530 164 L530 225 L690 225 L690 256" fill="none" stroke="#ffcc66" stroke-width="2" marker-end="url(#w)"/>
+
+  <!-- subagents -->
+  <rect x="60" y="260" width="220" height="110" rx="6" fill="#202020" stroke="#ffcc66"/>
+  <text x="170" y="284" fill="#e6e6e6" text-anchor="middle">subagent</text>
+  <text x="170" y="302" fill="#8a8a8a" text-anchor="middle">endpoint a40-81</text>
+  <text x="170" y="322" fill="#e6e6e6" text-anchor="middle">readonly: research</text>
+  <text x="170" y="342" fill="#8a8a8a" text-anchor="middle">own agent loop,</text>
+  <text x="170" y="358" fill="#8a8a8a" text-anchor="middle">sees only its prompt</text>
+
+  <rect x="320" y="260" width="220" height="110" rx="6" fill="#202020" stroke="#ffcc66"/>
+  <text x="430" y="284" fill="#e6e6e6" text-anchor="middle">subagent</text>
+  <text x="430" y="302" fill="#8a8a8a" text-anchor="middle">endpoint a40-202</text>
+  <text x="430" y="322" fill="#e6e6e6" text-anchor="middle">readonly: false</text>
+  <text x="430" y="342" fill="#8a8a8a" text-anchor="middle">edits, runs commands</text>
+  <text x="430" y="358" fill="#8a8a8a" text-anchor="middle">(asks you unless yolo)</text>
+
+  <rect x="580" y="260" width="220" height="110" rx="6" fill="#202020" stroke="#ffcc66"/>
+  <text x="690" y="284" fill="#e6e6e6" text-anchor="middle">subagent</text>
+  <text x="690" y="302" fill="#8a8a8a" text-anchor="middle">endpoint a40-81</text>
+  <text x="690" y="322" fill="#e6e6e6" text-anchor="middle">waits for a slot</text>
+  <text x="690" y="342" fill="#8a8a8a" text-anchor="middle">endpoint "parallel"</text>
+  <text x="690" y="358" fill="#8a8a8a" text-anchor="middle">limits requests</text>
+
+  <!-- reports -->
+  <path d="M170 370 L170 410 L430 410" fill="none" stroke="#77dd99" stroke-width="2"/>
+  <line x1="430" y1="370" x2="430" y2="410" stroke="#77dd99" stroke-width="2"/>
+  <path d="M690 370 L690 410 L430 410" fill="none" stroke="#77dd99" stroke-width="2"/>
+  <path d="M430 410 L840 410 L840 112 L624 112" fill="none" stroke="#77dd99" stroke-width="2" marker-end="url(#g)"/>
+  <text x="500" y="432" fill="#77dd99">wait returns each report when it is ready:</text>
+  <text x="500" y="450" fill="#77dd99">the master replans for the idle endpoint</text>
+
+  <!-- answer -->
+  <path d="M240 150 L90 150 L90 140" fill="none" stroke="#77dd99" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#g)"/>
+  <text x="20" y="172" fill="#77dd99">checks reports,</text>
+  <text x="20" y="190" fill="#77dd99">answers you</text>
+
+  <text x="20" y="485" fill="#8a8a8a">subagents cannot start subagents or ask questions; C-g cancels the master and all subagents</text>
+</svg>

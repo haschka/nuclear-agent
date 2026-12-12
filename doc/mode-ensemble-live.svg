@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="520" viewBox="0 0 900 520" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="13">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#66ccff"/>
+    </marker>
+    <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#ffcc66"/>
+    </marker>
+    <marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#bea0ff"/>
+    </marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#77dd99"/>
+    </marker>
+  </defs>
+  <rect width="900" height="520" fill="#000"/>
+  <text x="20" y="30" fill="#66ccff" font-size="16" font-weight="bold">ensemble, judge_mode "live": the judge watches and steers</text>
+  <text x="20" y="52" fill="#8a8a8a">time runs to the right; workers never wait for the judge</text>
+
+  <!-- worker lanes -->
+  <text x="20" y="104" fill="#e6e6e6">worker 1</text>
+  <text x="20" y="174" fill="#e6e6e6">worker 2</text>
+  <text x="20" y="244" fill="#e6e6e6">worker 3</text>
+
+  <!-- worker 1: runs, gets hint, continues, finishes -->
+  <line x1="110" y1="100" x2="690" y2="100" stroke="#66ccff" stroke-width="6" stroke-linecap="round"/>
+  <text x="700" y="104" fill="#77dd99">done</text>
+  <!-- worker 2: finishes early, restarted by a hint -->
+  <line x1="110" y1="170" x2="420" y2="170" stroke="#66ccff" stroke-width="6" stroke-linecap="round"/>
+  <text x="428" y="160" fill="#77dd99">done</text>
+  <line x1="530" y1="170" x2="640" y2="170" stroke="#66ccff" stroke-width="6" stroke-linecap="round" stroke-dasharray="2 0"/>
+  <text x="648" y="174" fill="#77dd99">done</text>
+  <!-- worker 3: stopped, later forked from worker 1 -->
+  <line x1="110" y1="240" x2="330" y2="240" stroke="#66ccff" stroke-width="6" stroke-linecap="round"/>
+  <text x="336" y="246" fill="#ff6e6e" font-size="16">x</text>
+  <text x="350" y="232" fill="#ff6e6e">stopped</text>
+  <line x1="545" y1="240" x2="760" y2="240" stroke="#66ccff" stroke-width="6" stroke-linecap="round"/>
+  <text x="768" y="244" fill="#77dd99">done</text>
+
+  <!-- judge lane -->
+  <text x="20" y="344" fill="#bea0ff">judge</text>
+  <line x1="110" y1="340" x2="800" y2="340" stroke="#333" stroke-width="2" stroke-dasharray="4 4"/>
+  <!-- looks -->
+  <g fill="#202020" stroke="#bea0ff">
+    <rect x="190" y="326" width="56" height="28" rx="5"/>
+    <rect x="300" y="326" width="56" height="28" rx="5"/>
+    <rect x="440" y="326" width="56" height="28" rx="5"/>
+    <rect x="520" y="326" width="56" height="28" rx="5"/>
+    <rect x="780" y="326" width="80" height="28" rx="5"/>
+  </g>
+  <g fill="#e6e6e6" text-anchor="middle">
+    <text x="218" y="345">look</text>
+    <text x="328" y="345">look</text>
+    <text x="468" y="345">look</text>
+    <text x="548" y="345">look</text>
+    <text x="820" y="345">vote</text>
+  </g>
+
+  <!-- reports (dashed, up into judge) -->
+  <g stroke="#8a8a8a" stroke-width="1" stroke-dasharray="3 3" fill="none">
+    <line x1="210" y1="104" x2="210" y2="322"/>
+    <line x1="226" y1="174" x2="226" y2="322"/>
+    <line x1="320" y1="244" x2="320" y2="322"/>
+    <line x1="458" y1="174" x2="458" y2="322"/>
+  </g>
+
+  <!-- stop -->
+  <path d="M336 326 L336 252" fill="none" stroke="#ff6e6e" stroke-width="2" marker-end="url(#w)"/>
+  <!-- hint to worker 2 with worker 1's diff -->
+  <path d="M480 326 L520 186" fill="none" stroke="#ffcc66" stroke-width="2" marker-end="url(#w)"/>
+  <text x="365" y="296" fill="#ffcc66">hint, from=1</text>
+  <!-- fork worker 3 from worker 1 -->
+  <path d="M560 326 L548 252" fill="none" stroke="#ffcc66" stroke-width="2" marker-end="url(#w)"/>
+  <path d="M520 104 C 600 140, 600 200, 556 232" fill="none" stroke="#ffcc66" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#w)"/>
+  <text x="590" y="150" fill="#ffcc66">fork: copy of worker 1</text>
+
+  <!-- vote to result -->
+  <path d="M820 354 L820 420" fill="none" stroke="#77dd99" stroke-width="2" marker-end="url(#g)"/>
+  <rect x="640" y="424" width="240" height="72" rx="6" fill="#202020" stroke="#77dd99"/>
+  <text x="760" y="446" fill="#77dd99" text-anchor="middle">winner's diff applied</text>
+  <text x="760" y="464" fill="#e6e6e6" text-anchor="middle">after your y/n (or auto_apply)</text>
+  <text x="760" y="482" fill="#8a8a8a" text-anchor="middle">judge's answer to you</text>
+
+  <!-- legend -->
+  <text x="20" y="402" fill="#8a8a8a">a look: every live_every model calls of a worker, and when one finishes</text>
+  <text x="20" y="420" fill="#8a8a8a">(at most live_max_visits); it reads what each worker did since the</text>
+  <text x="20" y="438" fill="#8a8a8a">last look and its current diff</text>
+  <text x="20" y="462" fill="#ffcc66">hint: a note (with from: another worker's diff)</text>
+  <text x="20" y="480" fill="#ff6e6e">stop: end a failing worker</text>
+  <text x="20" y="498" fill="#ffcc66">fork: continue from another worker's copy</text>
+</svg>

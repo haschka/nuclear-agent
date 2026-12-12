@@ -1,0 +1,17 @@
+*.o
+/nuclear-agent
+/src/.deps/
+/src/.dirstamp
+/Makefile
+/Makefile.in
+/aclocal.m4
+/autom4te.cache/
+/build-aux/
+/m4/
+/config.h
+/config.log
+/config.status
+/configure
+/configure~
+/nuclear-agent-*.tar.*
+/nuclear-agent-*/

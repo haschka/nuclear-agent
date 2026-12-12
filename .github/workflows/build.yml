@@ -1,0 +1,30 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake pkg-config \
+            libncurses-dev libjson-c-dev libcurl4-openssl-dev
+      - name: Configure
+        run: ./autogen.sh && ./configure CC=${{ matrix.cc }} CFLAGS="-O2 -Werror"
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Smoke test
+        run: |
+          ./nuclear-agent --version
+          ./nuclear-agent --help >/dev/null
+      - name: Distribution
+        if: matrix.cc == 'gcc'
+        run: make distcheck

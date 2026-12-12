@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="430" viewBox="0 0 860 430" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="13">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#66ccff"/>
+    </marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#77dd99"/>
+    </marker>
+  </defs>
+  <rect width="860" height="430" fill="#000"/>
+  <text x="20" y="30" fill="#66ccff" font-size="16" font-weight="bold">which mode: several endpoints, four ways to use them</text>
+
+  <!-- questions -->
+  <rect x="20" y="60" width="300" height="50" rx="6" fill="#202020" stroke="#66ccff"/>
+  <text x="170" y="82" fill="#e6e6e6" text-anchor="middle">can the model do it alone?</text>
+  <text x="170" y="100" fill="#8a8a8a" text-anchor="middle">(try it: single is fast)</text>
+
+  <rect x="20" y="170" width="300" height="50" rx="6" fill="#202020" stroke="#66ccff"/>
+  <text x="170" y="192" fill="#e6e6e6" text-anchor="middle">is the work wide?</text>
+  <text x="170" y="210" fill="#8a8a8a" text-anchor="middle">(many independent parts)</text>
+
+  <rect x="20" y="280" width="300" height="50" rx="6" fill="#202020" stroke="#66ccff"/>
+  <text x="170" y="302" fill="#e6e6e6" text-anchor="middle">can a test judge the result?</text>
+  <text x="170" y="320" fill="#8a8a8a" text-anchor="middle">(a command, or a check script)</text>
+
+  <line x1="170" y1="110" x2="170" y2="166" stroke="#66ccff" stroke-width="2" marker-end="url(#a)"/>
+  <text x="180" y="144" fill="#ff6b6b">no</text>
+  <line x1="170" y1="220" x2="170" y2="276" stroke="#66ccff" stroke-width="2" marker-end="url(#a)"/>
+  <text x="180" y="254" fill="#ff6b6b">no: deep</text>
+
+  <!-- answers -->
+  <line x1="320" y1="85" x2="476" y2="85" stroke="#77dd99" stroke-width="2" marker-end="url(#g)"/>
+  <text x="380" y="78" fill="#77dd99">yes</text>
+  <rect x="480" y="60" width="360" height="50" rx="6" fill="#202020" stroke="#77dd99"/>
+  <text x="494" y="82" fill="#77dd99">single</text>
+  <text x="494" y="100" fill="#8a8a8a">minutes; helpers use idle endpoints</text>
+
+  <line x1="320" y1="195" x2="476" y2="195" stroke="#77dd99" stroke-width="2" marker-end="url(#g)"/>
+  <text x="380" y="188" fill="#77dd99">yes</text>
+  <rect x="480" y="170" width="360" height="50" rx="6" fill="#202020" stroke="#77dd99"/>
+  <text x="494" y="192" fill="#77dd99">orchestra</text>
+  <text x="494" y="210" fill="#8a8a8a">a master runs subagents on all slots</text>
+
+  <line x1="320" y1="305" x2="476" y2="270" stroke="#77dd99" stroke-width="2" marker-end="url(#g)"/>
+  <text x="372" y="276" fill="#77dd99">yes</text>
+  <rect x="480" y="240" width="360" height="50" rx="6" fill="#202020" stroke="#77dd99"/>
+  <text x="494" y="262" fill="#77dd99">team</text>
+  <text x="494" y="280" fill="#8a8a8a">many tries in copies; the test picks</text>
+
+  <line x1="320" y1="310" x2="476" y2="345" stroke="#77dd99" stroke-width="2" marker-end="url(#g)"/>
+  <text x="372" y="344" fill="#ff6b6b">no</text>
+  <rect x="480" y="320" width="360" height="50" rx="6" fill="#202020" stroke="#77dd99"/>
+  <text x="494" y="342" fill="#77dd99">ensemble</text>
+  <text x="494" y="360" fill="#8a8a8a">several answers; a judge compares</text>
+
+  <text x="20" y="405" fill="#8a8a8a">multi-agent modes cost time first (plans, checks, a judge): they pay off only where one attempt fails</text>
+</svg>

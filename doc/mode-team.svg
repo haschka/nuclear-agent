@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="560" viewBox="0 0 860 560" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="13">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#66ccff"/>
+    </marker>
+    <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#ffcc66"/>
+    </marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#77dd99"/>
+    </marker>
+  </defs>
+  <rect width="860" height="560" fill="#000"/>
+  <text x="20" y="30" fill="#66ccff" font-size="16" font-weight="bold">team: every slot works from the first minute; a test picks the winner</text>
+
+  <!-- time axis -->
+  <line x1="150" y1="62" x2="840" y2="62" stroke="#8a8a8a" marker-end="url(#a)"/>
+  <text x="150" y="54" fill="#8a8a8a">t = 0</text>
+  <text x="790" y="54" fill="#8a8a8a">time</text>
+
+  <!-- lanes labels -->
+  <text x="20" y="96" fill="#e6e6e6">check</text>
+  <text x="20" y="112" fill="#8a8a8a">1 slot</text>
+  <text x="20" y="146" fill="#e6e6e6">plan, then</text>
+  <text x="20" y="162" fill="#8a8a8a">ideators</text>
+  <text x="20" y="226" fill="#e6e6e6">candidates</text>
+  <text x="20" y="242" fill="#8a8a8a">lanes: up to 2</text>
+  <text x="20" y="258" fill="#8a8a8a">per endpoint,</text>
+  <text x="20" y="274" fill="#8a8a8a">each in its</text>
+  <text x="20" y="290" fill="#8a8a8a">own copy</text>
+
+  <!-- check -->
+  <rect x="150" y="80" width="220" height="40" rx="6" fill="#202020" stroke="#bea0ff"/>
+  <text x="260" y="105" fill="#e6e6e6" text-anchor="middle">writes check.sh</text>
+
+  <!-- plan then ideate -->
+  <rect x="150" y="132" width="200" height="40" rx="6" fill="#202020" stroke="#66ccff"/>
+  <text x="250" y="157" fill="#e6e6e6" text-anchor="middle">plan.md (read-only)</text>
+  <line x1="350" y1="152" x2="376" y2="152" stroke="#66ccff" stroke-width="2" marker-end="url(#a)"/>
+  <rect x="380" y="132" width="230" height="40" rx="6" fill="#202020" stroke="#66ccff"/>
+  <text x="495" y="150" fill="#e6e6e6" text-anchor="middle">ideators A..D at once</text>
+  <text x="495" y="165" fill="#8a8a8a" text-anchor="middle">proposal-a.md ... -d.md</text>
+
+  <!-- candidates: rows -->
+  <rect x="150" y="196" width="300" height="30" rx="5" fill="#202020" stroke="#ffcc66"/>
+  <text x="300" y="216" fill="#e6e6e6" text-anchor="middle">cand 1: solves directly</text>
+  <rect x="456" y="196" width="60" height="30" rx="5" fill="#3a1d1d" stroke="#ff6b6b"/>
+  <text x="486" y="216" fill="#ff6b6b" text-anchor="middle">fail</text>
+  <rect x="522" y="196" width="150" height="30" rx="5" fill="#202020" stroke="#ffcc66"/>
+  <text x="597" y="216" fill="#e6e6e6" text-anchor="middle">manager, worker</text>
+  <rect x="678" y="196" width="60" height="30" rx="5" fill="#3a1d1d" stroke="#ff6b6b"/>
+  <text x="708" y="216" fill="#ff6b6b" text-anchor="middle">fail</text>
+  <text x="746" y="216" fill="#8a8a8a">...</text>
+
+  <rect x="150" y="234" width="330" height="30" rx="5" fill="#202020" stroke="#ffcc66"/>
+  <text x="315" y="254" fill="#e6e6e6" text-anchor="middle">cand 2: solves directly</text>
+  <rect x="486" y="234" width="60" height="30" rx="5" fill="#3a1d1d" stroke="#ff6b6b"/>
+  <text x="516" y="254" fill="#ff6b6b" text-anchor="middle">fail</text>
+  <text x="556" y="254" fill="#8a8a8a">gives up (no progress)</text>
+
+  <rect x="150" y="272" width="200" height="30" rx="5" fill="#202020" stroke="#ffcc66"/>
+  <text x="250" y="292" fill="#e6e6e6" text-anchor="middle">cand 3: solves</text>
+  <text x="356" y="292" fill="#8a8a8a">waits for check</text>
+  <rect x="488" y="272" width="56" height="30" rx="5" fill="#3a1d1d" stroke="#ff6b6b"/>
+  <text x="516" y="292" fill="#ff6b6b" text-anchor="middle">fail</text>
+  <rect x="550" y="272" width="132" height="30" rx="5" fill="#202020" stroke="#ffcc66"/>
+  <text x="616" y="292" fill="#e6e6e6" text-anchor="middle">manager, worker</text>
+  <rect x="686" y="272" width="50" height="30" rx="5" fill="#1d3a26" stroke="#77dd99" stroke-width="2"/>
+  <text x="711" y="292" fill="#77dd99" text-anchor="middle">PASS</text>
+
+  <rect x="614" y="310" width="120" height="30" rx="5" fill="#202020" stroke="#ffcc66" stroke-dasharray="5 4"/>
+  <text x="674" y="330" fill="#e6e6e6" text-anchor="middle">cand 9 ...</text>
+  <text x="150" y="330" fill="#8a8a8a">a free lane starts a new candidate from a</text>
+  <text x="150" y="346" fill="#8a8a8a">proposal and the notes of the failed ones</text>
+
+  <!-- stop line -->
+  <line x1="740" y1="74" x2="740" y2="372" stroke="#77dd99" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="748" y="96" fill="#77dd99">first pass</text>
+  <text x="748" y="112" fill="#77dd99">stops all</text>
+
+  <!-- the loop of a candidate -->
+  <rect x="20" y="392" width="520" height="122" rx="6" fill="#202020" stroke="#ffcc66"/>
+  <text x="34" y="414" fill="#ffcc66">one candidate: a manager loop (team.rounds, default 6)</text>
+  <text x="34" y="436" fill="#e6e6e6">round 1    a worker solves, writes notes.md</text>
+  <text x="34" y="454" fill="#e6e6e6">test       check.sh in its copy decides, never a model</text>
+  <text x="34" y="472" fill="#e6e6e6">round 2..  a fresh manager reads notes, diff, test output</text>
+  <text x="34" y="490" fill="#e6e6e6">           and names ONE task; a fresh worker does it</text>
+  <text x="34" y="508" fill="#8a8a8a">a failing test overrides DONE; a repeated task ends it</text>
+
+  <rect x="560" y="392" width="280" height="122" rx="6" fill="#202020" stroke="#77dd99"/>
+  <text x="574" y="414" fill="#77dd99">the result</text>
+  <text x="574" y="436" fill="#e6e6e6">winner's changes applied</text>
+  <text x="574" y="454" fill="#e6e6e6">to the project</text>
+  <text x="574" y="476" fill="#8a8a8a">team.budget spent: test all,</text>
+  <text x="574" y="494" fill="#8a8a8a">apply the best so far</text>
+
+  <text x="20" y="545" fill="#8a8a8a">ledger: .nuclear-agent/team/RUN/ (task, plan, check, proposals, cand-k/ notes, tasks, logs)</text>
+</svg>

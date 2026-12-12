@@ -1,0 +1,662 @@
+'\" t
+.TH NUCLEAR-AGENT 1 "December 2026" "nuclear-agent 0.1.0" "User Commands"
+.SH NAME
+nuclear-agent \- a coding agent for the terminal
+.SH SYNOPSIS
+.B nuclear-agent
+[\fIoptions\fR] [\fIprompt\fR]
+.br
+.B nuclear-agent \-p
+[\fIoptions\fR] [\fIprompt\fR | \fB\-\fR]
+.br
+.B nuclear-agent \-\-init
+.SH DESCRIPTION
+.B nuclear-agent
+works on the code in the current directory with language models served by
+OpenAI-compatible chat endpoints (llama.cpp, vLLM, SGLang, qe, ...). The
+model reads and changes files, runs commands, searches code and the web,
+asks language servers and MCP servers, and keeps a task list. Every tool
+that changes something asks you first, unless yolo mode is on.
+.PP
+It works in four modes:
+.TP
+.B single
+one model does the work.
+.TP
+.B ensemble
+several workers solve the same task independently, revise their answers
+after reading each other's, and a judge votes for the best one.
+.TP
+.B orchestra
+a master model delegates subtasks to subagents on other endpoints, in
+parallel.
+.TP
+.B team
+a fixed pipeline of fresh agents spread over the endpoints: a planner, two
+ideators, a solver, then tests, a reviewer and a repairer until a test
+command passes.
+.PP
+See \fBMODES\fR below for exactly how each mode works.
+.SH GETTING STARTED
+.IP 1. 4
+Run a model behind an OpenAI-compatible server, for example
+.RS
+.EX
+llama-server -m model.gguf --jinja -c 65536 --port 8080
+.EE
+.RE
+.IP 2. 4
+Without any configuration nuclear-agent uses
+.I http://localhost:8080/v1
+(or \fB$OPENAI_BASE_URL\fR) and asks the server for its model. For several
+endpoints, write a configuration:
+.RS
+.EX
+nuclear-agent \-\-init
+$EDITOR ~/.config/nuclear-agent/config.json
+.EE
+.RE
+.IP 3. 4
+Start it in a project:
+.RS
+.EX
+cd ~/src/project
+nuclear-agent
+.EE
+.RE
+.IP 4. 4
+Type a request and press RET. Thinking, answers and tool calls appear in
+the conversation pane; when the model wants to change a file or run a
+command, a dialog shows the diff or the command and you answer
+\fBy\fR (allow), \fBa\fR (always), \fBn\fR (deny), \fBe\fR (deny and say
+why) or \fBY\fR (allow everything: yolo).
+.PP
+Without the interface, \fB\-p\fR runs one request and prints the answer on
+standard output (tool calls and notes go to standard error):
+.PP
+.EX
+nuclear-agent \-p "explain src/main.c"
+git diff | nuclear-agent \-p \-
+nuclear-agent \-p \-i shot.png "what is wrong in this screenshot?"
+nuclear-agent \-p \-\-yolo "fix the failing test in tests/parse.c"
+.EE
+.SH OPTIONS
+.TP
+.BR \-m ", " \-\-mode " " \fIMODE\fR
+start in \fBsingle\fR, \fBensemble\fR, \fBorchestra\fR or \fBteam\fR mode.
+.TP
+.BR \-e ", " \-\-endpoint " " \fINAME\fR
+the endpoint of the main agent (default: \fBdefault\fR in the
+configuration, else the first endpoint).
+.TP
+.BR \-c ", " \-\-continue
+continue the last session of this directory.
+.TP
+.BR \-s ", " \-\-session " " \fIID\fR
+continue the session \fIID\fR.
+.TP
+.BR \-p ", " \-\-print
+run the prompt without the interface and print the answer. Tools that
+change something are refused unless \fB\-\-yolo\fR is given. With no
+prompt, or "\-", the prompt is read from standard input.
+.TP
+.BR \-i ", " \-\-image " " \fIFILE\fR
+attach an image to the prompt (repeatable).
+.TP
+.BR \-y ", " \-\-yolo
+run all tools without asking.
+.TP
+.BR \-C ", " \-\-cwd " " \fIDIR\fR
+work in \fIDIR\fR.
+.TP
+.BI \-\-config " FILE"
+read only this configuration file (an empty file is fine).
+.TP
+.B \-\-init
+write an example configuration to ~/.config/nuclear-agent/config.json
+(when there is none) and exit.
+.TP
+.B \-\-ascii
+ASCII frames and symbols.
+.TP
+.B \-\-no\-mouse
+leave the mouse to the terminal.
+.TP
+.B \-\-no\-mcp
+do not start MCP servers.
+.TP
+.BR \-h ", " \-\-help
+a summary of the options.
+.TP
+.BR \-V ", " \-\-version
+the version.
+.PP
+A \fIprompt\fR given without \fB\-p\fR is sent as the first message of the
+interactive session.
+.SH THE SCREEN
+.TP
+.B top bar
+the mode tabs, the endpoint of the agent shown, state pills (READY, WAIT,
+THINK, WRITE, CALL, TOOL, ASK, ERROR, YOLO), how full the context is, the
+phase of an ensemble, the time.
+.TP
+.B side pane
+the agents (main, workers, judge, subagents; click one to watch it), the
+task list, the files changed in this session (+/\- lines), the MCP and
+language servers, the endpoints.
+.TP
+.B conversation
+your messages, the model's thinking (folded), its answers rendered as
+Markdown, and the tool calls with their results, diffs and command output
+(folded once done).
+.TP
+.B activity line
+what the agent does now. While the model writes something that is not
+shown (the arguments of a tool call, for example a file being written),
+a counter shows the tokens received and the speed. While it waits for a
+slow server it shows how long, and whether the server is still alive.
+.TP
+.B input
+the composer, with the images attached to the next message above it.
+.SH KEYS
+.SS Editing the input (Emacs)
+.TS
+l l.
+RET	send (while a turn runs: queue the message)
+M\-RET, C\-j	new line
+C\-a C\-e C\-b C\-f M\-b M\-f	move
+up, down	move by line; at the edges: input history
+M\-p M\-n	input history
+C\-d DEL M\-d M\-DEL	delete
+C\-k C\-u C\-w	kill to end, to start, region or word
+C\-y M\-y	yank, yank\-pop
+C\-SPC M\-w	set the mark, copy the region
+C\-/ C\-_ C\-x u	undo
+TAB	complete /commands and @paths
+.TE
+.SS The session
+.TS
+l l.
+C\-g, ESC ESC	cancel the running turn (and all its agents)
+PgUp PgDn M\-< M\->	scroll the conversation
+C\-t	unfold all thinking
+C\-o	unfold all tool output
+C\-x i	attach an image
+C\-x m	switch the mode
+C\-x e	switch the endpoint
+C\-x o, M\-1 .. M\-9	show another agent
+C\-x y	yolo mode on/off
+C\-x t	switch tools on/off for this session
+C\-x s	sessions
+C\-x n	a new session
+C\-x c	compact the conversation
+F3	settings: endpoints and teams
+C\-x 1	side pane on/off
+M\-x	all commands, with completion
+F1	help
+F2	mouse on/off
+C\-l	redraw
+C\-x C\-c	quit
+.TE
+.SS The mouse
+Dragging selects text into the PRIMARY selection (double click: a word,
+triple click: a line); a middle click pastes PRIMARY into the input; a
+right click copies a whole message; a click on a thinking or tool header
+folds or unfolds it; a click on an agent in the side pane shows it; the
+wheel scrolls. Pasting or dropping the path of an image attaches it. Hold
+Shift for the terminal's own selection, or switch the mouse off with F2.
+.SS Slash commands
+.TP
+.BI /mode " single|ensemble|orchestra|team"
+.TQ
+.BI /model " NAME"
+the endpoint of the main agent.
+.TQ
+.BI /image " FILE"
+attach an image.
+.TQ
+.B /yolo /new /sessions /compact /tools /agents /help
+.TQ
+.B /skills
+list the skills.
+.TQ
+.BI / "SKILL REQUEST"
+send the request with the skill's instructions.
+.PP
+\fB@path\fR in a message names a file; TAB completes it.
+.SH MODES
+.SS single
+One agent on one endpoint runs the agent loop: the request (system prompt,
+tools and the whole conversation) goes to the model; its answer streams in;
+if it called tools, they run (reading tools at once, the others after your
+approval) and their results go back to the model; this repeats until the
+model answers without a tool call, until \fBmax_steps\fR model calls, or
+until C\-g. The model may start read-only research subagents with the
+\fBagent\fR and \fBagentic_fetch\fR tools.
+.SS ensemble
+Every message runs a pipeline:
+.IP 1. 4
+\fBWorkers.\fR One worker per entry of \fBensemble.workers\fR (an endpoint
+name may repeat) gets the task: your message, its images and the earlier
+conversation as text. The workers run at the same time without seeing each
+other.
+.IP 2. 4
+\fBConsolidation\fR (\fBrounds\fR times, default 0). Every worker reads the final
+answers (and diffs) of the others, checks them against its own, corrects
+its solution and gives its final answer.
+.IP 3. 4
+\fBChecks\fR (copy isolation). Every worker leaves a check script for the
+task; every candidate is run against every worker's check and the
+\fBtest_command\fR, in scratch copies.
+.IP 4. 4
+\fBThe judge\fR (\fBensemble.judge\fR) compares all answers and diffs,
+listed in random order with identical patches merged and counted, and
+the table of checks; it checks claims against the code and votes with
+the \fBvote\fR tool.
+.IP 5. 4
+\fBThe result.\fR With \fBisolation: "readonly"\fR the workers only read
+and describe their changes, and the judge applies the chosen solution with
+its own tools. With \fBisolation: "copy"\fR every worker edits, builds and
+tests in a private copy of the project
+(~/.local/share/nuclear-agent/work/\fIsession\fR/w\fIN\fR), and the
+winner's changes are applied to the project after one dialog with the
+whole diff, or directly with \fBauto_apply\fR or in yolo mode. Files git
+ignores and binary files are not applied, nor files that also changed in
+the project during the run. The judge's answer goes into the
+conversation.
+.PP
+With \fBjudge_mode: "live"\fR the judge watches from the start instead
+of waiting: it gets a report of the workers' progress whenever one of them
+made \fBlive_every\fR model calls since its last look, and when one
+finishes (at most \fBlive_max_visits\fR looks). With the \fBsteer\fR
+tool it sends a worker a \fBhint\fR (optionally with another worker's
+current diff), \fBstop\fRs a failing worker, or \fBfork\fRs one from
+another worker's copy. Workers never wait for the judge; notes reach them
+before their next model call. At the end the judge votes as above; the
+consolidation rounds are not used.
+.SS orchestra
+The main agent runs on \fBorchestra.master\fR with all tools and an
+\fBagent\fR tool that lists the endpoints of \fBorchestra.workers\fR with
+their descriptions, and the \fBwait\fR and \fBstop_agent\fR tools. It
+plans the task with \fBtodos\fR, starts a subtask on every idle endpoint,
+and replans whenever \fBwait\fR returns a report: \fBagent\fR returns at
+once and the subagent works in the background; \fBwait\fR returns as soon
+as one finishes, with its report, the subagents still running and the idle
+endpoints. A subagent gets only its prompt as input; \fBreadonly: true\fR (default)
+allows research only, \fBfalse\fR all tools (asking you as usual).
+With \fBfiles\fR (paths or globs) the subagent may change only those
+files, and nobody else may change them while it runs; overlapping claims
+are refused.
+At most \fBmax_parallel\fR subagents run at once (0, the default: every
+slot of the subagent endpoints); a subagent without an endpoint goes to the
+one with the most free slots. A subagent's final message is the result of its call; subagents
+cannot start subagents.
+.SS team
+Every message runs a pipeline of new agents, each with a fresh context,
+spread over all endpoints and their slots from the first minute; they share
+state only through files in the run's ledger,
+\fI.nuclear-agent/team/RUN/\fR in the project:
+.IP 1. 4
+At once: \fBcheck\fR writes \fIcheck.sh\fR (unless \fBteam.test_command\fR
+is set), a short script that exits 0 only when the task is solved;
+\fBplan\fR (read-only) writes \fIplan.md\fR; and the first candidates solve
+the task directly.
+.IP 2. 4
+When the plan is ready, \fBideate\fR (read-only, at the same time,
+\fBteam.ideators\fR, default one per endpoint, 2 to 4) proposes approaches
+from different angles (\fIproposal-a.md\fR ...); later candidates start
+from them.
+.IP 3. 4
+Candidates run in lanes, one per endpoint slot (\fBteam.solvers\fR,
+default up to two per endpoint, at most 8), each in a private copy, as a
+manager loop of up to \fBteam.rounds\fR rounds (default 6): round 1 solves
+the task; while the test fails, a fresh read-only manager reads the notes,
+the diff and the test output and names one next task, which a fresh worker
+does, rewriting \fInotes.md\fR. A failing test overrides a manager's DONE;
+a repeated task ends the candidate; cut-off work is summarized into the
+notes. The first candidate that passes wins and stops everything else; a
+lane whose candidate ended starts another (\fBteam.candidates\fR in all,
+default twice the lanes), which reads the earlier candidates' notes.
+.IP 4. 4
+The winner's changes are applied to the project (asking unless yolo).
+With \fBteam.budget\fR (minutes) the run stops when it is spent: the last
+work of every candidate is tested, and the passing one, else the one that
+passed the most tests, is applied.
+.PP
+The verdict comes from a test, never from a model: passed, FAILED, or not
+verified when there is no check. Unset roles are spread over the
+endpoints; each step uses its endpoint's sampling settings.
+.SS Choosing a mode
+All modes use every configured endpoint, in different ways.
+.TP
+.B single
+One agent; its research helpers go to the least busy other endpoints.
+Wins when the model can do the task alone: it is by far the fastest.
+.TP
+.B ensemble
+N agents solve the same task; a judge compares and picks or merges.
+Wins when there is no test but answers can be compared: designs, reviews,
+risky changes.
+.TP
+.B orchestra
+A master splits the work over subagents on every free slot. Wins when the
+work is wide: many independent parts.
+.TP
+.B team
+Many candidates in private copies; a test picks the winner. Wins when the
+task is hard for the model and a test can tell right from wrong: tricky
+algorithms, specifications full of edge cases, bugs with a reproducer.
+.PP
+Multi-agent modes cost time first (plans, checks, proposals, a judge) and
+pay it back only when a single attempt would fail: use single first and
+switch to team for what it fails. On four A40s, with ten algorithm tasks
+the model solved alone, the single agent took a median of 2.6 minutes per
+task, the team 15 to 40 minutes.
+.PP
+The README has diagrams of the modes.
+.SH SETTINGS
+F3 opens the settings: the endpoints (edit with RET, a add, d delete, t
+test the connection, m use for the main agent or master), the ensemble
+team (workers, judge, isolation, judge mode), the orchestra team
+(master, subagent endpoints), the team mode (an endpoint per role, test
+command, ideators, lanes, rounds, candidates, time budget) and the MCP servers (RET edits one: name, type,
+command, arguments, environment, URL, headers, timeout, enabled; a adds
+one, d deletes one, t reconnects it; a changed server reconnects at once
+and its tools are replaced). s saves them back to the configuration
+files. Changes apply in the running session: an agent moves to another
+endpoint before its next request, compacting its conversation first on the
+old endpoint when the new context is smaller.
+.SH CONFIGURATION
+.I ~/.config/nuclear-agent/config.json
+is read first, then
+.I .nuclear-agent.json
+in the working directory: its values override, its endpoints and MCP
+servers are added (an entry with an existing name replaces it). The files
+are JSON; "${VAR}" in a string is replaced by the environment variable.
+A complete example is in
+.IR /usr/share/doc/nuclear-agent*/config.example.json .
+.PP
+.EX
+{
+  "endpoints": [
+    { "name": "local", "url": "http://localhost:8080/v1",
+      "model": "auto", "description": "Qwen on the GPU, fast",
+      "temperature": 0.6, "top_p": 0.95, "top_k": 20 },
+    { "name": "big", "url": "http://gpu2:8000/v1",
+      "model": "qwen", "api_key_env": "BIG_KEY",
+      "description": "the large model, slow, strong" }
+  ],
+  "default": "local",
+  "mode": "single",
+  "ensemble":  { "workers": ["local", "local", "big"],
+                 "judge": "big", "rounds": 1,
+                 "isolation": "copy", "auto_apply": false },
+  "orchestra": { "master": "big", "workers": ["local"],
+                 "max_parallel": 0 },
+  "mcp": {
+    "fs": { "command": "npx",
+            "args": ["\-y", "@modelcontextprotocol/server\-filesystem", "."] },
+    "remote": { "type": "http", "url": "https://example.org/mcp",
+                "headers": { "Authorization": "Bearer ${TOKEN}" } }
+  },
+  "permissions": {
+    "yolo": false,
+    "allowed_tools": ["bash:git status*", "bash:make*", "edit"],
+    "disabled_tools": ["sourcegraph", "mcp_remote_*"]
+  },
+  "compact_at": 0.85
+}
+.EE
+.SS Endpoints
+.TP
+.B name, url
+a name to refer to, and the base URL (ending in /v1).
+.TP
+.B model
+the model name, or "auto" for the first model the server lists.
+.TP
+.B description
+what the model is good at; the orchestra master reads it.
+.TP
+.B api_key, api_key_env
+the key, or the environment variable that holds it.
+.TP
+.B context_window
+the context size; default: what the server reports, else 32768.
+.TP
+.B max_tokens
+the longest answer.
+.TP
+.B temperature, top_p, top_k, min_p, presence_penalty, repeat_penalty
+sampling; unset keys are not sent and the server's defaults apply.
+.TP
+.B thinking
+true or false: sends chat_template_kwargs.enable_thinking.
+.TP
+.B reasoning_effort
+low, medium or high.
+.TP
+.B send_reasoning
+send the thinking back as reasoning_content (default true; Qwen templates
+use it for the current turn).
+.TP
+.B vision
+the model sees images (default true).
+.TP
+.B parallel
+requests the server takes at once (its slots; default 1).
+.TP
+.B native_tools
+false: describe the tools in the system prompt in Qwen's own format and
+read calls from the text, for servers without tool support.
+.TP
+.B extra_body, headers
+JSON added to every request body, HTTP headers.
+.TP
+.B connect_timeout, idle_timeout
+seconds (default 30 and 0). An idle timeout of 0 waits forever: slow
+engines may be silent for many minutes while they read a long prompt.
+.SS Other keys
+.TP
+.B default, mode
+the endpoint of the main agent and the mode at start.
+.TP
+.B ensemble
+\fBworkers\fR (endpoint names, may repeat; empty: \fBn\fR workers
+round-robin over the endpoints), \fBn\fR (default 0: up to two per
+endpoint as its slots allow, at most 8; 3 on a single endpoint),
+\fBjudge\fR, \fBrounds\fR
+(default 1), \fBisolation\fR ("readonly" or "copy"), \fBauto_apply\fR,
+\fBjudge_mode\fR ("end" or "live"), \fBlive_every\fR (default 4),
+\fBlive_max_visits\fR (default 12), \fBdiverse\fR (default true: every
+worker starts from another approach), \fBtest_command\fR (run in every
+candidate before the vote), \fBcheck_timeout\fR (seconds, default 300).
+.TP
+.B orchestra
+\fBmaster\fR, \fBworkers\fR (empty: all endpoints), \fBmax_parallel\fR
+(default 0: every slot).
+.TP
+.B team
+\fBplan\fR, \fBideate\fR (a list of two), \fBsolve\fR, \fBreview\fR,
+\fBrepair\fR (endpoint names; unset: spread over the endpoints),
+\fBideators\fR, \fBsolvers\fR (lanes), \fBrounds\fR (default 6),
+\fBcandidates\fR (0: automatic), \fBbudget\fR (minutes, 0: none),
+\fBtest_command\fR (decides pass or fail; unset: the planner writes a
+check), \fBcheck_timeout\fR (seconds,
+default 300).
+.TP
+.B skills
+\fBenabled\fR (default true; \fBfalse\fR alone also turns them off),
+\fBpaths\fR (more directories with skills).
+.TP
+.B mcp
+MCP servers by name: \fBcommand\fR, \fBargs\fR, \fBenv\fR, \fBcwd\fR for a
+local server (stdio); \fBtype\fR "http" or "sse", \fBurl\fR,
+\fBheaders\fR for a remote one; \fBtimeout\fR (seconds per call),
+\fBdisabled\fR. Their tools are named mcp_\fIserver\fR_\fItool\fR.
+"mcpServers" is accepted as well. "${VAR}" is expanded when the server is
+started, so saving from the settings keeps it.
+.TP
+.B lsp
+language servers by name with \fBcommand\fR, \fBargs\fR and
+\fBfiletypes\fR; clangd, pylsp, rust-analyzer, gopls and others are used
+when installed.
+.TP
+.B permissions
+\fByolo\fR, \fBallowed_tools\fR (patterns that never ask), and
+\fBdisabled_tools\fR (glob patterns of tools never offered to a model:
+the filter).
+.TP
+.B compact_at
+the share of the context window at which the conversation is summarized
+(default 0.85; 0: never).
+.TP
+.B max_steps
+model calls in one turn (default 200).
+.TP
+.B tool_output_max
+characters of a tool result sent to the model (default 30000).
+.TP
+.B web_search
+how \fBweb_search\fR searches: \fBurl\fR of a SearXNG instance (JSON format
+enabled), \fBapi_key\fR or \fBapi_key_env\fR for the Brave Search API
+(also \fB$BRAVE_API_KEY\fR), \fBprovider\fR ("auto", "searxng", "brave",
+"duckduckgo"). By default the configured ones are tried first, then
+DuckDuckGo, which needs no setup but may ask automated queries for a
+captcha.
+.TP
+.B context_files, system_prompt_extra
+more instruction files to read, text added to the system prompt.
+.SH PERMISSIONS
+Tools that only read (view, ls, glob, grep, fetch, web_search, lsp_*, ...)
+run without asking. All others ask, showing the diff, the command or the
+arguments. "Always" (\fBa\fR) allows a pattern for the rest of the
+session: \fBedit\fR, \fBwrite\fR, or for bash the command's words, like
+\fBbash:git commit *\fR. Patterns in \fBallowed_tools\fR apply always.
+Yolo mode (C\-x y, \fB\-\-yolo\fR, \fBY\fR in a dialog) allows everything.
+In print mode without \fB\-\-yolo\fR, tools that change something are
+refused.
+.SH CHANGED FILES
+Before each model call an agent is told which of the files it has viewed
+changed since, and by which agent (or "outside the file tools": a
+command, you, another program). An edit of a file that changed since the
+agent viewed it is refused until it views the file again.
+.SH CONTEXT AND COMPACTION
+The prompt prefix (system prompt, tools, history) stays byte-identical
+between the requests of a conversation, so servers with a prompt cache
+read only what is new. When a request fills more than \fBcompact_at\fR of
+the context window, or the server rejects it as too long, the conversation
+is compacted: first the oldest tool outputs are replaced by short
+placeholders (the newest stay; the model can run a tool again); only if
+that is not enough, the model writes a summary, and earlier messages stay
+on screen but are no longer sent. C\-x c compacts by hand.
+.PP
+A \fBview\fR of the same lines of an unchanged file returns a short note
+instead of a second copy. Command output longer than
+\fBtool_output_max\fR is cut in the middle; the whole output is saved in
+~/.local/share/nuclear-agent/outputs/ and the model gets its path.
+.SH TOOLS
+.TP
+.B view, write, edit, multiedit
+read files (images are shown to the model) and change them; edits match
+whitespace-tolerantly and show a diff.
+.TP
+.B ls, glob, grep
+find files and code (ripgrep when installed).
+.TP
+.B bash, job_output, job_kill
+run commands (the working directory persists), background jobs.
+.TP
+.B fetch, download, web_search, sourcegraph
+the web.
+.TP
+.B agent, agentic_fetch
+subagents.
+.TP
+.B todos, question
+the task list in the side pane; ask you a question.
+.TP
+.B vote, steer
+the judge's tools.
+.TP
+.B wait, stop_agent
+the orchestra master's: reports of subagents, stopping one.
+.TP
+.B lsp_diagnostics, lsp_definition, lsp_references, lsp_hover, lsp_symbols, lsp_call_hierarchy, lsp_rename, lsp_restart
+language servers; diagnostics are also added after every edit.
+.TP
+.B mcp_\fIserver\fB_\fItool\fR
+the tools of MCP servers.
+.PP
+The project's instructions are read from AGENTS.md, CLAUDE.md, QWEN.md,
+GEMINI.md, NUCLEAR.md, .cursorrules and .github/copilot-instructions.md,
+and from ~/.config/nuclear-agent/AGENTS.md for every project.
+.SH SKILLS
+A skill is a directory with a \fISKILL.md\fR: a front matter with
+\fBname\fR and \fBdescription\fR between "---" lines, then the
+instructions; scripts and reference files may lie next to it. Skills are
+read at the start from \fI~/.config/nuclear-agent/skills/\fR,
+\fI~/.claude/skills/\fR, the project's \fI.claude/skills/\fR and
+\fI.nuclear-agent/skills/\fR and the directories in \fBskills.paths\fR
+(a later one replaces a skill of the same name). The system prompt lists
+their names and descriptions; the read-only \fBskill\fR tool returns a
+skill's instructions and its files when a task matches its description.
+.SH FILES
+.TP
+.I ~/.config/nuclear-agent/config.json
+the configuration.
+.TP
+.I ./.nuclear-agent.json
+the project's configuration.
+.TP
+.I ~/.config/nuclear-agent/AGENTS.md
+instructions for every project.
+.TP
+.I ~/.local/share/nuclear-agent/sessions/
+saved sessions.
+.TP
+.I ~/.local/share/nuclear-agent/work/
+the private project copies of ensemble workers.
+.TP
+.I ~/.local/state/nuclear-agent/nuclear-agent.log
+the log.
+.SH ENVIRONMENT
+.TP
+.B OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL
+the endpoint when there is no configuration.
+.TP
+.B BRAVE_API_KEY
+a key for the Brave Search API, used by \fBweb_search\fR.
+.TP
+.B NA_THEME
+"terminal": only the terminal's own colours.
+.TP
+.B NA_DEPTH
+"256" or "16": limit the colours.
+.TP
+.B NA_LOG
+the log file.
+.SH EXAMPLES
+Three workers on two servers, the copy of the winner applied after review:
+.PP
+.EX
+nuclear-agent \-m ensemble
+.EE
+.PP
+A strong slow model directing fast ones:
+.PP
+.EX
+nuclear-agent \-m orchestra
+.EE
+.PP
+Continue yesterday's work in this directory:
+.PP
+.EX
+nuclear-agent \-c
+.EE
+.SH SEE ALSO
+.BR llama-server (1),
+.BR rg (1),
+.BR xclip (1)
+.PP
+https://github.com/haschka/nuclear-agent

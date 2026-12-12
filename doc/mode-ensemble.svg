@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="560" viewBox="0 0 940 560" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="13">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#66ccff"/>
+    </marker>
+    <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#ffcc66"/>
+    </marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#77dd99"/>
+    </marker>
+    <marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#bea0ff"/>
+    </marker>
+  </defs>
+  <rect width="940" height="560" fill="#000"/>
+  <text x="20" y="30" fill="#66ccff" font-size="16" font-weight="bold">ensemble: diverse workers, cross-checks, a judge votes</text>
+
+  <!-- phase labels -->
+  <text x="290" y="64" fill="#66ccff" text-anchor="middle">1 workers</text>
+  <text x="290" y="82" fill="#8a8a8a" text-anchor="middle">in parallel, own approaches</text>
+  <text x="535" y="64" fill="#ffcc66" text-anchor="middle">2 checks</text>
+  <text x="535" y="82" fill="#8a8a8a" text-anchor="middle">candidate x check</text>
+  <text x="790" y="64" fill="#bea0ff" text-anchor="middle">3 judge</text>
+
+  <!-- task -->
+  <rect x="20" y="210" width="140" height="92" rx="6" fill="#202020" stroke="#bea0ff"/>
+  <text x="90" y="234" fill="#e6e6e6" text-anchor="middle">you</text>
+  <text x="90" y="254" fill="#8a8a8a" text-anchor="middle">message,</text>
+  <text x="90" y="270" fill="#8a8a8a" text-anchor="middle">images, earlier</text>
+  <text x="90" y="286" fill="#8a8a8a" text-anchor="middle">talk as text</text>
+
+  <!-- workers -->
+  <g fill="#202020" stroke="#66ccff">
+    <rect x="200" y="100" width="180" height="84" rx="6"/>
+    <rect x="200" y="214" width="180" height="84" rx="6"/>
+    <rect x="200" y="328" width="180" height="84" rx="6"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="290" y="122" fill="#e6e6e6">worker 1</text>
+    <text x="290" y="140" fill="#8a8a8a">plain start</text>
+    <text x="290" y="158" fill="#8a8a8a">copy w1</text>
+    <text x="290" y="176" fill="#ffcc66">writes .na-check.sh</text>
+    <text x="290" y="236" fill="#e6e6e6">worker 2</text>
+    <text x="290" y="254" fill="#8a8a8a">"reproduce first"</text>
+    <text x="290" y="272" fill="#8a8a8a">copy w2</text>
+    <text x="290" y="290" fill="#ffcc66">writes .na-check.sh</text>
+    <text x="290" y="350" fill="#e6e6e6">worker 3</text>
+    <text x="290" y="368" fill="#8a8a8a">"root cause first"</text>
+    <text x="290" y="386" fill="#8a8a8a">copy w3</text>
+    <text x="290" y="404" fill="#ffcc66">writes .na-check.sh</text>
+  </g>
+  <path d="M160 256 L180 256 L180 142 L196 142" fill="none" stroke="#66ccff" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="160" y1="256" x2="196" y2="256" stroke="#66ccff" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M180 256 L180 370 L196 370" fill="none" stroke="#66ccff" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- check matrix -->
+  <rect x="430" y="150" width="210" height="210" rx="6" fill="#202020" stroke="#ffcc66"/>
+  <text x="448" y="174" fill="#ffcc66">check of</text><text x="540" y="174" fill="#ffcc66">1</text><text x="578" y="174" fill="#ffcc66">2</text><text x="616" y="174" fill="#ffcc66">3</text>
+  <g font-size="13">
+    <text x="448" y="206" fill="#e6e6e6">cand. 1</text>
+    <text x="527" y="206" fill="#77dd99">ok</text><text x="565" y="206" fill="#77dd99">ok</text><text x="603" y="206" fill="#77dd99">ok</text>
+    <text x="448" y="236" fill="#e6e6e6">cand. 2</text>
+    <text x="527" y="236" fill="#77dd99">ok</text><text x="565" y="236" fill="#77dd99">ok</text><text x="603" y="236" fill="#ff6e6e">no</text>
+    <text x="448" y="266" fill="#e6e6e6">cand. 3</text>
+    <text x="527" y="266" fill="#ff6e6e">no</text><text x="565" y="266" fill="#77dd99">ok</text><text x="603" y="266" fill="#ff6e6e">no</text>
+  </g>
+  <text x="535" y="300" fill="#8a8a8a" text-anchor="middle">each in a scratch copy,</text>
+  <text x="535" y="318" fill="#8a8a8a" text-anchor="middle">+ test_command if set</text>
+  <text x="535" y="342" fill="#8a8a8a" text-anchor="middle">(code that ran)</text>
+  <line x1="380" y1="142" x2="426" y2="190" stroke="#ffcc66" stroke-width="2" marker-end="url(#w)"/>
+  <line x1="380" y1="256" x2="426" y2="256" stroke="#ffcc66" stroke-width="2" marker-end="url(#w)"/>
+  <line x1="380" y1="370" x2="426" y2="320" stroke="#ffcc66" stroke-width="2" marker-end="url(#w)"/>
+
+  <!-- judge -->
+  <rect x="690" y="150" width="200" height="210" rx="6" fill="#202020" stroke="#bea0ff"/>
+  <g text-anchor="middle">
+    <text x="790" y="174" fill="#bea0ff">judge</text>
+    <text x="790" y="200" fill="#e6e6e6">answers + diffs,</text>
+    <text x="790" y="218" fill="#e6e6e6">the check table</text>
+    <text x="790" y="244" fill="#8a8a8a">random order</text>
+    <text x="790" y="262" fill="#8a8a8a">(no position bias)</text>
+    <text x="790" y="286" fill="#8a8a8a">equal patches merged</text>
+    <text x="790" y="304" fill="#8a8a8a">and counted as votes</text>
+    <text x="790" y="340" fill="#bea0ff">vote(number, reason)</text>
+  </g>
+  <line x1="640" y1="256" x2="686" y2="256" stroke="#bea0ff" stroke-width="2" marker-end="url(#p)"/>
+
+  <!-- result -->
+  <rect x="650" y="420" width="270" height="110" rx="6" fill="#202020" stroke="#77dd99"/>
+  <g text-anchor="middle">
+    <text x="785" y="444" fill="#77dd99">4 result</text>
+    <text x="785" y="466" fill="#e6e6e6">copy: the winner's diff is applied</text>
+    <text x="785" y="484" fill="#e6e6e6">after your y/n (or auto_apply)</text>
+    <text x="785" y="502" fill="#e6e6e6">readonly: the judge applies it</text>
+    <text x="785" y="520" fill="#8a8a8a">the judge's answer goes to you</text>
+  </g>
+  <line x1="790" y1="360" x2="790" y2="416" stroke="#77dd99" stroke-width="2" marker-end="url(#g)"/>
+  <path d="M650 515 L40 515 L40 306" fill="none" stroke="#77dd99" stroke-width="2" marker-end="url(#g)"/>
+
+  <text x="60" y="450" fill="#8a8a8a">optional: debate rounds (rounds: N) before the checks;</text>
+  <text x="60" y="468" fill="#8a8a8a">off by default: voting gives most of their gain</text>
+  <text x="60" y="486" fill="#8a8a8a">judge_mode "live": the judge steers while they work</text>
+</svg>

@@ -1,0 +1,48 @@
+{
+  "endpoints": [
+    {
+      "name": "local",
+      "url": "http://localhost:8080/v1",
+      "model": "auto",
+      "description": "Qwen, fast, good at code",
+      "context_window": 0,
+      "max_tokens": 32768,
+      "temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0,
+      "vision": true,
+      "parallel": 1
+    },
+    {
+      "name": "qe",
+      "url": "http://127.0.0.1:8097/v1",
+      "model": "qe",
+      "description": "Qwen3.8-Flash-Next on qe, slow prefill, strong reasoning"
+    }
+  ],
+  "default": "local",
+  "mode": "single",
+  "ensemble": { "workers": [], "n": 0, "judge": null, "rounds": 0,
+                "diverse": true, "test_command": null, "check_timeout": 300,
+                "isolation": "copy", "auto_apply": false,
+                "judge_mode": "end", "live_every": 4, "live_max_visits": 12 },
+  "orchestra": { "master": null, "workers": [], "max_parallel": 0 },
+  "team": { "plan": null, "ideate": [], "solve": null, "review": null,
+            "repair": null, "test_command": null, "ideators": 0, "solvers": 0,
+            "rounds": 6, "candidates": 0, "budget": 0,
+            "check_timeout": 300 },
+  "skills": { "enabled": true, "paths": [] },
+  "mcp": {
+    "example-stdio": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-everything"], "disabled": true },
+    "example-http": { "type": "http", "url": "https://example.org/mcp",
+                      "headers": { "Authorization": "Bearer ${TOKEN}" }, "disabled": true }
+  },
+  "lsp_auto": true,
+  "permissions": {
+    "yolo": false,
+    "allowed_tools": ["bash:git status*", "bash:make*"],
+    "disabled_tools": ["sourcegraph"]
+  },
+  "max_steps": 200,
+  "compact_at": 0.85,
+  "tool_output_max": 30000,
+  "ui": { "theme": "default", "ascii": false, "mouse": true }
+}

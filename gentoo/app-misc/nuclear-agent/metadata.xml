@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<name>Thomas Haschka</name>
+	</maintainer>
+	<longdescription>
+		nuclear-agent is a coding agent with a curses interface, written in C.
+		It talks to OpenAI-compatible chat endpoints (llama.cpp, vLLM, qe, ...),
+		has file, shell, search, web, language server and MCP tools, and works
+		in three modes: a single model, an ensemble of workers whose answers a
+		judge votes on, and an orchestra in which a master model delegates to
+		subagents on other endpoints.
+	</longdescription>
+	<upstream>
+		<remote-id type="github">haschka/nuclear-agent</remote-id>
+	</upstream>
+</pkgmetadata>
