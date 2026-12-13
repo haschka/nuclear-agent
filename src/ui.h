@@ -64,7 +64,14 @@ void draw_scroll_edge(int y, int x, int h, long top, long total);
 #define KMETA 0x1000000
 #define KPASTE 0x2000000 /* ui_getkey: bracketed paste, text in ui_paste_text() */
 #define KMOUSE 0x4000000 /* ui_getkey: a mouse event, see ui_last_mouse() */
+#define KQUIT 0x8000000  /* ui_getkey: the terminal hung up or a quit was requested:
+                            every dialog closes (as with C-g) and the program ends */
 #define CTRL(c) ((c) & 0x1f)
+
+/* ask ui_getkey to return KQUIT from now on (async-signal-safe: for
+ * SIGTERM and SIGHUP handlers); whether that happened */
+void ui_request_quit(void);
+int ui_quitting(void);
 
 /* ---- mouse ------------------------------------------------------------- */
 enum { MB_PRESS = 1, MB_RELEASE, MB_DRAG, MB_CLICK2, MB_CLICK3, MB_WHEEL_UP, MB_WHEEL_DOWN,

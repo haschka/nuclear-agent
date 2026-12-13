@@ -678,7 +678,8 @@ static int download_run(toolctx_t *c, json_object *args, tool_t *t)
         tool_err(c, "only http:// and https:// URLs can be downloaded");
         return -1;
     }
-    char *path = tool_path(c, fp);
+    char *path = tool_path_access(c, fp, 1);
+    if (!path) return -1;
     if (dir_exists(path)) {
         tool_err(c, "%s is a directory: give a file name", path);
         free(path);

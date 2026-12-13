@@ -6,6 +6,7 @@
  * whose answers a judge votes on; an orchestrator that hands subtasks to
  * subagents on other endpoints. */
 #define _GNU_SOURCE
+#include "access.h"
 #include "agent.h"
 #include "skills.h"
 #include "app.h"
@@ -36,6 +37,11 @@ static void usage(FILE *f)
             "  -i, --image FILE      attach an image to the prompt (repeatable)\n"
             "  -y, --yolo            run tools without asking\n"
             "  -C, --cwd DIR         work in DIR\n"
+            "      --trust           trust the directory for this run (no question)\n"
+            "      --unconfined      meta-yolo: no trust question, no access limits, no sandbox,\n"
+            "                        no questions at all (only inside a sandboxed VM; also --meta-yolo)\n"
+            "      --allow-read DIR  let the models read DIR too (this run)\n"
+            "      --allow-write DIR let the models read and change DIR too (this run)\n"
             "      --config FILE     use this configuration file only\n"
             "      --init            write an example configuration and exit\n"
             "      --ascii           ASCII frames and symbols\n"
@@ -101,9 +107,15 @@ int main(int argc, char **argv)
         {"config", required_argument, 0, 1},  {"init", no_argument, 0, 2},
         {"ascii", no_argument, 0, 3},         {"no-mouse", no_argument, 0, 4},
         {"no-mcp", no_argument, 0, 5},        {"help", no_argument, 0, 'h'},
-        {"version", no_argument, 0, 'V'},     {0, 0, 0, 0}};
+        {"version", no_argument, 0, 'V'},     {"trust", no_argument, 0, 6},
+        {"allow-read", required_argument, 0, 7}, {"allow-write", required_argument, 0, 8},
+        {"unconfined", no_argument, 0, 9},    {"meta-yolo", no_argument, 0, 9},
+        {0, 0, 0, 0}};
     const char *mode = NULL, *ep = NULL, *sess = NULL, *config = NULL, *cwd = NULL;
-    int cont = 0, print = 0, yolo = 0, init = 0, ascii = 0, nomouse = 0, nomcp = 0;
+    int cont = 0, print = 0, yolo = 0, init = 0, ascii = 0, nomouse = 0, nomcp = 0, trust = 0, unconfined = 0;
+    strlist allow_r, allow_w;
+    sl_init(&allow_r);
+    sl_init(&allow_w);
     strlist images;
     sl_init(&images);
     int c;
@@ -122,6 +134,10 @@ int main(int argc, char **argv)
         case 3: ascii = 1; break;
         case 4: nomouse = 1; break;
         case 5: nomcp = 1; break;
+        case 6: trust = 1; break;
+        case 7: sl_push(&allow_r, optarg); break;
+        case 8: sl_push(&allow_w, optarg); break;
+        case 9: unconfined = 1; break;
         case 'h': usage(stdout); return 0;
         case 'V': printf("nuclear-agent %s\n", NA_VERSION); return 0;
         default: usage(stderr); return 2;
@@ -141,6 +157,14 @@ int main(int argc, char **argv)
         free(p);
         return 0;
     }
+    /* before anything of the directory is read: its configuration,
+     * AGENTS.md and skills steer the agent */
+    {
+        char d[PATH_MAX];
+        if (!getcwd(d, sizeof(d))) strcpy(d, ".");
+        if (!unconfined) unconfined = conf_peek_unconfined(config);
+        if (!trust_check(d, trust || unconfined)) return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
     net_global_init();
     char *err = NULL;
@@ -151,6 +175,8 @@ int main(int argc, char **argv)
     if (ascii) CF.ascii = 1;
     if (nomouse) CF.mouse = 0;
     if (yolo) CF.yolo = 1;
+    if (unconfined) CF.unconfined = 1;
+    if (CF.unconfined) CF.yolo = 1; /* meta-yolo includes yolo */
     if (mode) {
         int m = mode_from_name(mode);
         if (m < 0) {
@@ -170,6 +196,18 @@ int main(int argc, char **argv)
     char here[PATH_MAX];
     if (!getcwd(here, sizeof(here))) strcpy(here, "/");
     app_init(here);
+    access_init(here);
+    for (size_t i = 0; i < allow_r.n; i++) access_grant(allow_r.v[i], 0, 0);
+    for (size_t i = 0; i < allow_w.n; i++) access_grant(allow_w.v[i], 1, 0);
+    if (CF.unconfined)
+        fprintf(stderr, "nuclear-agent: UNCONFINED (meta-yolo): the models can read and change all your files "
+                        "and nothing asks\n");
+    else {
+        const char *why = NULL;
+        if (!sandbox_available(&why))
+            fprintf(stderr, "nuclear-agent: shell commands cannot be confined here (%s): every command "
+                            "will ask first\n", why);
+    }
     tools_init();
     skills_init(here);
     lsp_init();

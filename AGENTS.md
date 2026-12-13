@@ -17,7 +17,7 @@ pthreads via pkg-config); new source files go into `Makefile.am`;
 verify headless with print mode against a server:
 
 ```sh
-OPENAI_BASE_URL=http://127.0.0.1:8080/v1 ./nuclear-agent --config /dev/null -p --yolo --no-mcp "..."
+OPENAI_BASE_URL=http://127.0.0.1:8080/v1 ./nuclear-agent --config /dev/null --trust -p --yolo --no-mcp "..."
 ```
 
 A sanitizer build: `cc -std=gnu11 -O1 -g -fsanitize=address,undefined -pthread
@@ -39,6 +39,8 @@ $(pkg-config --cflags ncursesw json-c libcurl) src/*.c -o na-asan $(pkg-config
 | `tools_fs.c` `tools_sh.c` `tools_web.c` | the built-in tools |
 | `mcp.c/h`, `lsp.c/h` | MCP client (stdio, streamable HTTP, SSE), LSP client and lsp_* tools |
 | `conf.c/h` | configuration files |
+| `access.c/h` | trust at the start, the file tools' access check, grants, `request_access` |
+| `sandbox.c/h` | the shell commands' sandbox (user and mount namespaces, prepared before fork) |
 | `session.c` | saved sessions |
 | `net.c/h` | libcurl requests and streams, SSE parser |
 | `diff.c/h` | Myers line diff |
@@ -59,8 +61,10 @@ archives them (`msg->archived`) instead.
   is in registry order, history is never rewritten.
 - Every tool call in an assistant message gets exactly one tool result,
   also when cancelled.
-- Tools resolve paths with `tool_path()` (isolated ensemble workers map the
-  project into their copy) and call `tool_confirm()` before changing anything.
+- Tools resolve paths with `tool_path_access()` (access check; isolated
+  ensemble workers map the project into their copy) and call
+  `tool_confirm()` before changing anything. Commands the model runs go
+  through `access_sandbox()`.
 - No default timeouts on model requests: slow engines may be silent for
   minutes while they read a prompt.
 

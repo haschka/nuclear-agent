@@ -23,7 +23,7 @@
   "ensemble": { "workers": [], "n": 0, "judge": null, "rounds": 0,
                 "diverse": true, "test_command": null, "check_timeout": 300,
                 "isolation": "copy", "auto_apply": false,
-                "judge_mode": "end", "live_every": 4, "live_max_visits": 12 },
+                "judge_mode": "end", "live_every": 4, "live_max_visits": 0 },
   "orchestra": { "master": null, "workers": [], "max_parallel": 0 },
   "team": { "plan": null, "ideate": [], "solve": null, "review": null,
             "repair": null, "test_command": null, "ideators": 0, "solvers": 0,
@@ -41,7 +41,9 @@
     "allowed_tools": ["bash:git status*", "bash:make*"],
     "disabled_tools": ["sourcegraph"]
   },
-  "max_steps": 200,
+  "access": { "read": [], "write": [] },
+  "unconfined": false,
+  "max_steps": 0,
   "compact_at": 0.85,
   "tool_output_max": 30000,
   "ui": { "theme": "default", "ascii": false, "mouse": true }

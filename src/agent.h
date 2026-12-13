@@ -259,6 +259,10 @@ image_t *image_load(const char *path, char **err);
  * what the user said, malloc'd, or NULL) */
 int perm_ask(agent_t *a, const char *tool, const char *summary, const char *detail,
              int detail_kind, const char *pattern, char **reply);
+/* perm_ask; with force set, yolo and the allowed patterns do not apply:
+ * the user is always asked (refused without a UI) */
+int perm_ask_ex(agent_t *a, const char *tool, const char *summary, const char *detail,
+                int detail_kind, const char *pattern, int force, char **reply);
 /* a question from the model to the user; the answer (malloc'd) or NULL
  * if cancelled */
 char *ask_user(agent_t *a, const char *question, const strlist *options);

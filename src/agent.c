@@ -363,6 +363,14 @@ static char *system_prompt(agent_t *a)
               a->copy_root ? a->copy_root : a->cwd, u.sysname, u.machine, date,
               file_exists(gitdir) ? "yes" : "no");
     free(gitdir);
+    if (CF.unconfined)
+        sb_add(&b, "Access: you run unconfined (the machine itself is a sandbox): you can read and change "
+                   "files anywhere the user's account can; stay within what the task needs.\n");
+    else
+        sb_add(&b, "Access: you can read and change files only in the working directory and in /tmp (your "
+                   "own files there); shell commands run in a sandbox where nothing else exists except the "
+                   "read-only system directories. If the user asks you to work with files elsewhere, call "
+                   "request_access for that directory first.\n");
     sb_add(&b,
            "\n# How to work\n"
            "- Understand before you change: find the relevant code with grep and glob and read it "
@@ -1306,7 +1314,7 @@ int agent_run_turn(agent_t *a)
             rc = -1;
             break;
         }
-        if (a->steps >= CF.max_steps) {
+        if (CF.max_steps > 0 && a->steps >= CF.max_steps) {
             agent_note(a, 0, "Stopped after %d model calls in one turn (max_steps). Send a message to "
                              "continue.", a->steps);
             break;
@@ -1541,14 +1549,22 @@ static void perm_free(perm_req_t *r)
 int perm_ask(agent_t *a, const char *tool, const char *summary, const char *detail,
              int detail_kind, const char *pattern, char **reply)
 {
+    return perm_ask_ex(a, tool, summary, detail, detail_kind, pattern, 0, reply);
+}
+
+int perm_ask_ex(agent_t *a, const char *tool, const char *summary, const char *detail,
+                int detail_kind, const char *pattern, int force, char **reply)
+{
     if (reply) *reply = NULL;
     app_lock();
-    int auto_ok = A.yolo || perm_pattern_match(&CF.allowed_tools, tool, summary) ||
-                  perm_pattern_match(&A.session_allowed, tool, summary);
+    int auto_ok = !force && (A.yolo || perm_pattern_match(&CF.allowed_tools, tool, summary) ||
+                             perm_pattern_match(&A.session_allowed, tool, summary));
     app_unlock();
     if (auto_ok) return 1;
     if (A.headless) {
-        if (reply) *reply = xstrdup("This is a non-interactive run without --yolo: only reading tools may be used.");
+        if (reply)
+            *reply = xstrdup(force ? "This is a non-interactive run: nobody can approve this command."
+                                   : "This is a non-interactive run without --yolo: only reading tools may be used.");
         return 0;
     }
     int prev = a->state;

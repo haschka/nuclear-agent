@@ -37,7 +37,9 @@ subagents in parallel and integrates their work.
 * **You stay in control.** Every change asks first, with the diff (or
   yolo mode), patterns to allow for a session, a filter of tools never
   offered to a model, and a settings pane to change endpoints and teams
-  while a session runs.
+  while a session runs. A directory must be trusted before the agent
+  starts in it, and the models reach only the project and `/tmp`: shell
+  commands run in a sandbox, and more is opened only when you allow it.
 * **A calm interface.** Two framed panes on black with a `#66ccff` accent,
   Emacs keys, mouse selection into the X11 PRIMARY selection and
   middle-click paste, rendered Markdown, live token counters, no emojis.
@@ -61,6 +63,10 @@ subagents in parallel and integrates their work.
 cd your/project && nuclear-agent
 ```
 
+The first start in a directory asks whether you trust it (see
+[Trust and access](#trust-and-access)); the models then work only in it
+and in `/tmp`.
+
 Without a configuration it uses `$OPENAI_BASE_URL` (default
 `http://localhost:8080/v1`), `$OPENAI_API_KEY` and `$OPENAI_MODEL`, so a
 plain `llama-server --jinja` on port 8080 just works.
@@ -71,6 +77,8 @@ nuclear-agent -c                         # continue the last session here
 nuclear-agent -p "explain src/main.c"    # no interface: print the answer
 nuclear-agent -p -i shot.png "what is wrong in this screenshot?"
 git diff | nuclear-agent -p -            # the prompt from standard input
+nuclear-agent --allow-read ~/notes       # let the models read one more directory
+nuclear-agent --unconfined               # meta-yolo, only inside a sandboxed VM
 ```
 
 ## Build
@@ -143,9 +151,14 @@ interface (`F3`, below). A complete example is in
     "yolo": false,
     "allowed_tools": ["bash:git status*", "bash:make*"],
     "disabled_tools": ["sourcegraph"]
-  }
+  },
+  "access": { "read": ["~/notes"], "write": [] },
+  "unconfined": false
 }
 ```
+
+`access` and `unconfined` count only in the global file (or `--config`):
+a project's `.nuclear-agent.json` cannot widen what the models reach.
 
 ### The settings pane
 
@@ -161,8 +174,20 @@ opens the settings in the interface:
   thinking, images, timeouts) with a connection test; `a` adds one, `d`
   deletes one, `t` tests one, `m` makes it the main agent's (the master's
   in the orchestra mode).
+* **General**: start mode, model calls per turn (`max_steps`, 0: no
+  limit), when to compact, tool output size, yolo, unconfined (meta-yolo,
+  confirmed in a dialog), allowed and disabled tools, the directories
+  outside the project the models may read or change, the trusted
+  directories (saved at once), context files, built-in language servers
+  (applied at once), skills and their paths, web search (provider,
+  SearXNG URL, Brave key), shell, extra system prompt, theme, ASCII, mouse
+  (theme, ASCII, mouse and skills after a restart). Only the keys changed
+  here are written on save; the access lists and unconfined always go to
+  the global file.
 * **Ensemble team**: the workers (a count per endpoint, `+` and `-`), the
-  judge, isolation, judge mode, rounds, approaches, test command.
+  judge, isolation, judge mode, rounds, approaches, test command, workers
+  when none are listed, check timeout, how often and how many times a
+  live judge looks (`live_max_visits`, 0: no limit).
 * **Orchestra team**: the master, the endpoints subagents may use, how
   many run at once.
 * **Team**: an endpoint per role of the team mode (planner, ideator A and
@@ -176,6 +201,21 @@ opens the settings in the interface:
   one, `d` deletes one, `t` reconnects one. A changed server reconnects at
   once and its tools are replaced; `${VAR}` stays as written in the file
   and is expanded only when the server starts, so tokens are not saved.
+  `e` switches a server on or off.
+* **Language servers**: your own ones first, then the built-in ones
+  (clangd, pylsp, pyright, rust-analyzer, gopls, ...), each with its file
+  types and state: running, starting, failed with the error, ready to
+  start when a tool needs it, switched off, or not installed (the program
+  is not in PATH). `RET` edits one in a form: name, command, arguments,
+  file types, root markers, init options (a JSON object, checked), enabled;
+  the form's title says at once whether the command is installed, and
+  words typed after the program in the command move to the arguments.
+  Editing a built-in server makes it your own entry of that name.
+  `a` adds one: your own, or one based on a built-in server. `e` switches
+  one on or off (a built-in one is switched off with
+  `"lsp": {"name": {"disabled": true}}`), `d` deletes your own (the
+  built-in one of that name comes back), `t` restarts one. Changes apply
+  at once: running servers stop and start again when next needed.
 * `s` saves: every endpoint goes back to the file it came from; new ones
   and the team settings go to the project's `.nuclear-agent.json` when
   there is one, else to the global file. A key read from a variable is
@@ -281,8 +321,8 @@ usual agent loop:
    parallel. Every call gets exactly one result, also when denied or
    cancelled.
 4. The results are appended and the loop goes back to 1, until the model
-   answers without a tool call (or `max_steps` model calls, default 200,
-   or you press `C-g`).
+   answers without a tool call (or `max_steps` model calls if set, default 0:
+   no limit, or you press `C-g`).
 
 The model may start helpers itself: `agent` and `agentic_fetch` run a
 research subagent (only reading, searching and web tools) on the endpoint
@@ -386,7 +426,7 @@ task:
    everything it has seen in its conversation, and the result is applied
    as above. The consolidation `rounds` are not used in this mode.
 
-At most `live_max_visits` looks (default 12) bound the judge's cost. Every
+`live_max_visits` can bound the judge's cost (default 0: no limit). Every
 look and every steer is shown as a note in the main conversation, and the
 top bar shows `live: 2/3 working, look 4`. The judge's looks need a slot on
 its endpoint: give it an endpoint of its own, or a server with one slot
@@ -598,13 +638,58 @@ it: it must view it again first. Ensemble workers in `copy` mode each have
 their own copy and see each other's work only through the judge or the
 consolidation rounds.
 
+### Trust and access
+
+At the start nuclear-agent asks whether you trust the directory, before it
+reads anything in it (its `AGENTS.md`, `.nuclear-agent.json` and skills
+steer the agent): `y` trusts it and everything below it for good (saved in
+`~/.config/nuclear-agent/trusted`), `o` only this time, `n` quits. Your home
+directory and `/` get an extra warning. Print mode asks on the terminal too;
+without one, an untrusted directory is refused unless you pass `--trust`.
+
+The models can read and change files only in the project directory and in
+`/tmp` (only your own files and directories there):
+
+* The file tools (`view`, `write`, `edit`, `ls`, `glob`, `grep`, `download`,
+  `lsp_*`) check the real path, symbolic links resolved, and tell the model
+  why they refuse.
+* Shell commands, also background jobs, run in a sandbox made of a user
+  and a mount namespace (no root, no extra program): the system
+  directories are visible read-only, `/tmp` and the project are writable,
+  and nothing else exists, so no home directories, `/root`, `/mnt` or
+  `/media`. Your uid stays the same, so files belong to you. Where the
+  kernel does not allow these namespaces, every shell command asks first,
+  yolo or not.
+* For anything else the model calls `request_access` (it is told to, only
+  when you asked for work there). You are always asked, yolo or not: allow
+  for the session, allow always (saved in `"access": {"read": [...],
+  "write": [...]}` of the global configuration; a project's
+  `.nuclear-agent.json` cannot grant access), or deny.
+* `--allow-read DIR` and `--allow-write DIR` open more for one run; the
+  settings (`F3`, General) edit the allowed and the trusted directories.
+
+Limits: in `/tmp` shell commands can still read other users' files that
+are readable for everyone (the file tools refuse them), and MCP and
+language servers are not confined: they are programs you configured.
+
+Yolo mode does not change any of this: it stops the questions before
+edits and commands, but a directory outside the project still needs your
+answer. **Unconfined** (meta-yolo) drops the confinement as well: no trust
+question, no access checks, no sandbox, `request_access` grants at once,
+and yolo is on. It is meant for an agent that already runs in a sandboxed
+virtual machine. Start it with `--unconfined` (or `--meta-yolo`), with
+`"unconfined": true` in the global configuration, or switch it on in the
+settings (General, with a confirmation). The top bar then shows
+`UNCONFINED` instead of `YOLO`.
+
 ### Permissions and the filter
 
 Tools that only read run without asking. Everything else asks: allow once
 (`y`), always for this session (`a`, for a pattern like `bash:git commit *`
 or `edit`), deny (`n`), deny and tell the model why (`e`), or switch to yolo
 (`Y`). `C-x y` switches yolo mode; `"yolo": true` in the configuration or
-`--yolo` starts with it. `allowed_tools` takes the same patterns
+`--yolo` starts with it. Yolo covers tools inside the project: access to
+other directories still asks (see above, and unconfined for a VM). `allowed_tools` takes the same patterns
 permanently.
 
 `disabled_tools` is the filter: tools (glob patterns, also for MCP tools
@@ -624,6 +709,7 @@ tools on and off for the session.
 | `agent`, `agentic_fetch` | subagents (research; in orchestra mode on other endpoints) |
 | `todos` | a task list shown in the side pane |
 | `question` | ask you something |
+| `request_access` | ask you to open a directory outside the project (read, or read and change); always asks, yolo or not |
 | `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, `lsp_call_hierarchy`, `lsp_rename`, `lsp_restart` | language servers; diagnostics are also appended after every edit |
 | `mcp_<server>_<tool>` | tools of MCP servers (stdio, streamable HTTP, SSE) |
 
@@ -696,10 +782,10 @@ like any other.
 | `C-t` / `C-o` | unfold all thinking / all tool output |
 | `C-x i` | attach an image (pasting or dropping an image path attaches it too) |
 | `C-x m` / `C-x e` | mode / endpoint |
-| `F3` | settings: endpoints, ensemble, orchestra and team mode, MCP servers |
+| `F3` | settings: endpoints, general, ensemble, orchestra and team mode, MCP and language servers |
 | `/skills`, `/<skill> ...` | list the skills, use one for a request |
 | `C-x o`, `M-1`..`M-9` | view another agent |
-| `C-x y` | yolo |
+| `C-x y` | yolo (directories outside the project still ask) |
 | `C-x t` | tools on/off (the filter) |
 | `C-x s` / `C-x n` | sessions / new session |
 | `C-x c` | compact the conversation |
@@ -708,6 +794,10 @@ like any other.
 | `C-x 1` | side pane |
 | `M-x` | all commands |
 | `F1` | help, `F2` mouse on/off, `C-l` redraw, `C-x C-c` quit |
+
+`SIGTERM` or a closed terminal (`SIGHUP`, a dropped SSH connection) ends
+nuclear-agent cleanly, also with a dialog open; changes in an open
+settings dialog are then not saved.
 
 Mouse: drag selects text into PRIMARY (double click a word, triple click a
 line), middle click pastes it into the input, right click copies a whole
@@ -762,9 +852,10 @@ The modes follow what recent work found to matter:
 ## Files
 
 * `~/.config/nuclear-agent/config.json`, `./.nuclear-agent.json`
+* `~/.config/nuclear-agent/trusted`: the trusted directories
 * `~/.local/share/nuclear-agent/sessions/`: saved conversations
 * `~/.local/share/nuclear-agent/work/`: the ensemble workers' copies
-* `~/.local/share/nuclear-agent/outputs/`: command output too long for the context
+* `~/.local/share/nuclear-agent/outputs/<pid>/`: command output too long for the context
 * `~/.local/state/nuclear-agent/nuclear-agent.log`: the log (`$NA_LOG`)
 
 `NA_THEME=terminal` uses only the terminal's colours; `NA_DEPTH=256` or

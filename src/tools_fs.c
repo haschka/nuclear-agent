@@ -9,6 +9,8 @@
 #include "diff.h"
 #include "render.h"
 #include "tools.h"
+
+#include "access.h"
 #include "util.h"
 
 #include <ctype.h>
@@ -196,7 +198,8 @@ static int t_view(toolctx_t *c, json_object *args, tool_t *t)
         tool_err(c, "Missing parameter file_path: the path of the file to read.");
         return -1;
     }
-    char *abs = tool_path(c, p);
+    char *abs = tool_path_access(c, p, 0);
+    if (!abs) return -1;
     struct stat st;
     if (stat(abs, &st) < 0) {
         missing_file(c, abs);
@@ -424,7 +427,8 @@ static int t_write(toolctx_t *c, json_object *args, tool_t *t)
         tool_err(c, "Missing parameter content: the complete new content of the file.");
         return -1;
     }
-    char *abs = tool_path(c, p);
+    char *abs = tool_path_access(c, p, 1);
+    if (!abs) return -1;
     char *pp = pretty(c, abs);
     char *old = NULL;
     int ret = -1;
@@ -871,7 +875,8 @@ static int t_edit(toolctx_t *c, json_object *args, tool_t *t)
         tool_err(c, "old_string and new_string are the same; there is nothing to change.");
         return -1;
     }
-    char *abs = tool_path(c, p);
+    char *abs = tool_path_access(c, p, 1);
+    if (!abs) return -1;
     char *pp = pretty(c, abs);
     char *text = NULL, *res = NULL;
     int ret = -1;
@@ -963,7 +968,8 @@ static int t_multiedit(toolctx_t *c, json_object *args, tool_t *t)
         if (parsed) json_object_put(parsed);
         return -1;
     }
-    char *abs = tool_path(c, p);
+    char *abs = tool_path_access(c, p, 1);
+    if (!abs) return -1;
     char *pp = pretty(c, abs);
     char *text = NULL, *cur = NULL;
     int ret = -1;
@@ -1177,7 +1183,8 @@ static int t_ls(toolctx_t *c, json_object *args, tool_t *t)
 {
     (void)t;
     const char *p = targ(args, K_DIR);
-    char *abs = tool_path(c, p ? p : ".");
+    char *abs = tool_path_access(c, p ? p : ".", 0);
+    if (!abs) return -1;
     char *pp = pretty(c, abs);
     if (!dir_exists(abs)) {
         if (file_exists(abs)) tool_err(c, "%s is a file, not a directory. Use view to read it.", pp);
@@ -1302,6 +1309,16 @@ static int t_glob(toolctx_t *c, json_object *args, tool_t *t)
         pat = pat2;
     } else if (str_starts(pat, "./")) {
         pat += 2;
+    }
+    {
+        char *why = NULL;
+        if (access_check(c->agent, base, 0, &why) < 0) {
+            tool_err(c, "%s", why);
+            free(why);
+            free(base);
+            free(pat2);
+            return -1;
+        }
     }
     if (!dir_exists(base)) {
         missing_file(c, base);
@@ -1499,6 +1516,7 @@ typedef struct {
     const char *base;
     volatile int *cancel;
     int visited;
+    agent_t *agent; /* for the access check of symbolic links */
 } gwalk_t;
 
 static int line_hit(gwalk_t *g, const char *line)
@@ -1509,6 +1527,14 @@ static int line_hit(gwalk_t *g, const char *line)
 
 static void grep_file(gwalk_t *g, const char *path)
 {
+    /* a link may point outside what the agent may read */
+    struct stat lst;
+    if (lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        char *why = NULL;
+        int no = access_check(g->agent, path, 0, &why) < 0;
+        free(why);
+        if (no) return;
+    }
     size_t len;
     char *data = file_read(path, &len);
     if (!data) return;
@@ -1599,7 +1625,8 @@ static int t_grep(toolctx_t *c, json_object *args, tool_t *t)
     int ctx = (int)jint(args, "context", jint(args, "context_lines", jint(args, "-C", 0)));
     if (ctx < 0) ctx = 0;
     if (ctx > 10) ctx = 10;
-    char *base = tool_path(c, d ? d : ".");
+    char *base = tool_path_access(c, d ? d : ".", 0);
+    if (!base) return -1;
     if (!file_exists(base)) {
         missing_file(c, base);
         free(base);
@@ -1624,7 +1651,8 @@ static int t_grep(toolctx_t *c, json_object *args, tool_t *t)
     }
     if (!used_rg) {
         gwalk_t g = {.o = &o, .lit = pat, .literal = literal, .icase = icase, .ctx = ctx,
-                     .include = include, .base = dir_exists(base) ? base : c->cwd, .cancel = c->cancel};
+                     .include = include, .base = dir_exists(base) ? base : c->cwd, .cancel = c->cancel,
+                     .agent = c->agent};
         if (!literal) {
             int rc = regcomp(&g.re, pat, REG_EXTENDED | REG_NOSUB | (icase ? REG_ICASE : 0));
             if (rc) {

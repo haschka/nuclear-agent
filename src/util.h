@@ -175,6 +175,13 @@ int proc_run(const char *const argv[], const char *cwd, const char *input, int t
 int proc_run_ex(const char *const argv[], const char *cwd, const char *input, int timeout_ms,
                 size_t max_out, volatile int *cancel, volatile int *detach,
                 void (*on_out)(void *ud, const char *s, size_t n), void *ud, proc_result *r);
+/* proc_run_ex with setup(ud) called in the child before it changes to
+ * cwd and runs argv (system calls only: the child of a threaded
+ * program); setup returns 0 or an errno, which fails the start */
+int proc_run_setup(const char *const argv[], const char *cwd, const char *input, int timeout_ms,
+                   size_t max_out, volatile int *cancel, volatile int *detach,
+                   void (*on_out)(void *ud, const char *s, size_t n), void *ud,
+                   int (*setup)(const void *), const void *setup_ud, proc_result *r);
 void proc_result_free(proc_result *r);
 
 /* ---- log --------------------------------------------------------------- */

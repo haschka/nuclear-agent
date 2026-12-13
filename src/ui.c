@@ -22,6 +22,7 @@
 #include <limits.h>
 #include <locale.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -627,14 +628,33 @@ static int raw_seq(wint_t c)
     return -1;
 }
 
+static volatile sig_atomic_t quit_flag;
+
+void ui_request_quit(void) { quit_flag = 1; }
+int ui_quitting(void) { return quit_flag; }
+
+/* the terminal is gone (hang-up, error, closed): nothing can be read
+ * any more, so waiting for a key would return at once forever */
+static int tty_gone(short revents)
+{
+    if (revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        quit_flag = 1;
+        return 1;
+    }
+    return 0;
+}
+
 int ui_getkey(int timeout_ms)
 {
     for (;;) {
+        if (quit_flag) return KQUIT;
         if (wake_fd >= 0 && timeout_ms != 0) {
             /* wait for a key or a wake-up from another thread */
             struct pollfd pf[2] = {{0, POLLIN, 0}, {wake_fd, POLLIN, 0}};
             int pr = poll(pf, 2, timeout_ms);
-            if (pr <= 0) return -1;
+            if (pr < 0) return quit_flag ? KQUIT : -1; /* a signal */
+            if (pr == 0) return -1;
+            if (tty_gone(pf[0].revents)) return KQUIT;
             if (!(pf[0].revents & POLLIN)) return -1;
             timeout(0);
         } else {
@@ -642,7 +662,11 @@ int ui_getkey(int timeout_ms)
         }
         wint_t ch;
         int r = get_wch(&ch);
-        if (r == ERR) return -1;
+        if (r == ERR) {
+            struct pollfd p0 = {0, POLLIN, 0};
+            if (poll(&p0, 1, 0) > 0 && tty_gone(p0.revents)) return KQUIT;
+            return quit_flag ? KQUIT : -1;
+        }
         if (r == KEY_CODE_YES) {
             if (ch == KEY_MOUSE) {
                 if (mouse_translate()) return KMOUSE;

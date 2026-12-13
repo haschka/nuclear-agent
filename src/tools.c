@@ -2,6 +2,8 @@
  * tools that act on agents: agent, agentic_fetch, todos, question, vote */
 #define _GNU_SOURCE
 #include "tools.h"
+
+#include "access.h"
 #include "lsp.h"
 
 #include <ctype.h>
@@ -176,7 +178,7 @@ int tool_allowed_for(agent_t *a, tool_t *t)
     if (!strcmp(t->name, "steer")) return (a->flags & AF_STEER) != 0;
     if (!strcmp(t->name, "wait") || !strcmp(t->name, "stop_agent"))
         return a->kind == AK_MAIN && A.mode == MODE_ORCHESTRA;
-    if (!strcmp(t->name, "question")) return !(a->flags & AF_NO_ASK);
+    if (!strcmp(t->name, "question") || !strcmp(t->name, "request_access")) return !(a->flags & AF_NO_ASK);
     if ((!strcmp(t->name, "agent") || !strcmp(t->name, "agentic_fetch")) && (a->flags & AF_NO_AGENT))
         return 0;
     if (t->flags & T_HIDDEN) return 0;
@@ -305,8 +307,23 @@ void tool_out(toolctx_t *c, const char *fmt, ...)
     free(s);
 }
 
+static int confirm(toolctx_t *c, const char *tool, const char *summary, const char *detail, int detail_kind,
+                   const char *pattern, int force);
+
 int tool_confirm(toolctx_t *c, const char *tool, const char *summary, const char *detail,
                  int detail_kind, const char *pattern)
+{
+    return confirm(c, tool, summary, detail, detail_kind, pattern, 0);
+}
+
+int tool_confirm_forced(toolctx_t *c, const char *tool, const char *summary, const char *detail,
+                        int detail_kind, const char *pattern)
+{
+    return confirm(c, tool, summary, detail, detail_kind, pattern, 1);
+}
+
+static int confirm(toolctx_t *c, const char *tool, const char *summary, const char *detail, int detail_kind,
+                   const char *pattern, int force)
 {
     char *reply = NULL;
     if (c->msg) {
@@ -314,7 +331,7 @@ int tool_confirm(toolctx_t *c, const char *tool, const char *summary, const char
         c->msg->status = TS_ASKING;
         app_unlock();
     }
-    int ok = perm_ask(c->agent, tool, summary, detail, detail_kind, pattern, &reply);
+    int ok = perm_ask_ex(c->agent, tool, summary, detail, detail_kind, pattern, force, &reply);
     if (c->msg) {
         app_lock();
         c->msg->status = ok ? TS_RUNNING : TS_DENIED;
@@ -361,6 +378,19 @@ char *tool_path(toolctx_t *c, const char *p)
             free(abs);
             abs = m;
         }
+    }
+    return abs;
+}
+
+char *tool_path_access(toolctx_t *c, const char *p, int write)
+{
+    char *abs = tool_path(c, p);
+    char *why = NULL;
+    if (access_check(c->agent, abs, write, &why) < 0) {
+        tool_err(c, "%s", why);
+        free(why);
+        free(abs);
+        return NULL;
     }
     return abs;
 }
@@ -1071,5 +1101,6 @@ void tools_init(void)
     tools_sh_register();
     tools_web_register();
     tools_agent_register();
+    access_register_tools();
     lsp_register_tools();
 }

@@ -1062,6 +1062,16 @@ int proc_run_ex(const char *const argv[], const char *cwd, const char *input, in
                 size_t max_out, volatile int *cancel, volatile int *detach,
                 void (*on_out)(void *ud, const char *s, size_t n), void *ud, proc_result *r)
 {
+    return proc_run_setup(argv, cwd, input, timeout_ms, max_out, cancel, detach, on_out, ud, NULL, NULL, r);
+}
+
+#define SETUP_FAILED 0x40000000 /* in the errno the child reports: from setup */
+
+int proc_run_setup(const char *const argv[], const char *cwd, const char *input, int timeout_ms,
+                   size_t max_out, volatile int *cancel, volatile int *detach,
+                   void (*on_out)(void *ud, const char *s, size_t n), void *ud,
+                   int (*setup)(const void *), const void *setup_ud, proc_result *r)
+{
     memset(r, 0, sizeof(*r));
     r->fd = -1;
     int out[2], in[2] = {-1, -1};
@@ -1114,6 +1124,14 @@ int proc_run_ex(const char *const argv[], const char *cwd, const char *input, in
         }
         dup2(out[1], 1);
         dup2(out[1], 2);
+        if (setup) {
+            int e = setup(setup_ud);
+            if (e) {
+                e |= SETUP_FAILED;
+                if (write(errp[1], &e, sizeof(e)) < 0) _exit(127);
+                _exit(127);
+            }
+        }
         if (cwd && chdir(cwd) < 0) {
             int e = errno;
             if (write(errp[1], &e, sizeof(e)) < 0) _exit(127);
@@ -1135,7 +1153,8 @@ int proc_run_ex(const char *const argv[], const char *cwd, const char *input, in
         waitpid(pid, NULL, 0);
         close(out[0]);
         if (input) close(in[1]);
-        r->out = xasprintf("cannot run %s: %s", argv[0], strerror(e));
+        if (e & SETUP_FAILED) r->out = xasprintf("cannot set up the sandbox for %s: %s", argv[0], strerror(e & ~SETUP_FAILED));
+        else r->out = xasprintf("cannot run %s: %s", argv[0], strerror(e));
         return -1;
     }
     strbuf b;

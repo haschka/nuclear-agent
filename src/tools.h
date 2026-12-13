@@ -86,6 +86,13 @@ void tool_out(toolctx_t *c, const char *fmt, ...) __attribute__((format(printf, 
  * the model, including what the user said) */
 int tool_confirm(toolctx_t *c, const char *tool, const char *summary, const char *detail,
                  int detail_kind, const char *pattern);
+/* tool_confirm that always asks the user (yolo and allowed patterns do
+ * not apply) */
+int tool_confirm_forced(toolctx_t *c, const char *tool, const char *summary, const char *detail,
+                        int detail_kind, const char *pattern);
+/* resolve a path argument (tool_path) and check that the agent may read
+ * (write = 0) or change it: NULL with the tool error set when not */
+char *tool_path_access(toolctx_t *c, const char *p, int write);
 /* output while running (shown live in the UI) */
 void tool_live(toolctx_t *c, const char *s, size_t n);
 /* resolve a path argument: relative to the agent's cwd; for an isolated

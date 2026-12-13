@@ -2,6 +2,8 @@
  * persists between calls), background jobs (job_output, job_kill) */
 #define _GNU_SOURCE
 #include "tools.h"
+
+#include "access.h"
 #include "util.h"
 
 #include <ctype.h>
@@ -347,7 +349,7 @@ static char *tmpenv_of(toolctx_t *c)
     return e;
 }
 
-static int start_job(toolctx_t *c, const char *cmd);
+static int start_job(toolctx_t *c, const char *cmd, const sandbox_t *sb);
 static void adopt_job(toolctx_t *c, const char *cmd, proc_result *r, const char *cwdfile);
 
 static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
@@ -360,13 +362,33 @@ static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
     }
     int bg = jbool(args, "run_in_background", 0) || jbool(args, "background", 0) ||
              jbool(args, "is_background", 0);
-    if (!command_is_safe(cmd)) {
+    /* the sandbox keeps the command in the directories the model may use */
+    sandbox_t *sb = access_sandbox(c->agent);
+    if (!sb && !CF.unconfined) {
+        /* none here: the user sees every command, yolo or not */
+        const char *why = NULL;
+        sandbox_available(&why);
+        char *det = xasprintf("%s\n\n# NOT confined: %s; this command can read and change all your files",
+                              cmd, why ? why : "the project directory is /");
+        char *pat = command_pattern(cmd);
+        int ok = tool_confirm_forced(c, "bash", cmd, det, DK_CODE, pat);
+        free(pat);
+        free(det);
+        if (!ok) return -1;
+    } else if (!command_is_safe(cmd)) {
         char *pat = command_pattern(cmd);
         int ok = tool_confirm(c, "bash", cmd, cmd, DK_CODE, pat);
         free(pat);
-        if (!ok) return -1;
+        if (!ok) {
+            sandbox_free(sb);
+            return -1;
+        }
     }
-    if (bg) return start_job(c, cmd);
+    if (bg) {
+        int r = start_job(c, cmd, sb);
+        sandbox_free(sb);
+        return r;
+    }
 
     int timeout = timeout_arg(args);
     char cwdfile[] = "/tmp/na-cwd-XXXXXX";
@@ -381,8 +403,9 @@ static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
     const char *cwd = c->cwd && dir_exists(c->cwd) ? c->cwd : NULL;
     agent_t *ag = c->agent;
     if (ag) __sync_add_and_fetch(&ag->bash_fg, 1);
-    int rc = proc_run_ex(argv, cwd, NULL, timeout * 1000, 8u << 20, c->cancel, ag ? &ag->bash_detach : NULL,
-                         live_cb, c, &r);
+    int rc = proc_run_setup(argv, cwd, NULL, timeout * 1000, 8u << 20, c->cancel, ag ? &ag->bash_detach : NULL,
+                            live_cb, c, sb ? sandbox_enter : NULL, sb, &r);
+    sandbox_free(sb);
     if (ag && __sync_sub_and_fetch(&ag->bash_fg, 1) == 0) ag->bash_detach = 0;
     free(argv);
     free(script);
@@ -433,9 +456,10 @@ static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
         /* too long for the context: the whole output stays in a file the
          * model can grep or view */
         static int seq;
-        char *dir = path_join(data_dir(), "outputs");
+        /* a directory per process: only its own is opened to the sandbox */
+        char *dir = xasprintf("%s/outputs/%d", data_dir(), (int)getpid());
         mkdir_p(dir);
-        char *f = xasprintf("%s/%d-%d.log", dir, (int)getpid(), __sync_add_and_fetch(&seq, 1));
+        char *f = xasprintf("%s/%d.log", dir, __sync_add_and_fetch(&seq, 1));
         if (file_write(f, r.out, strlen(r.out)) == 0)
             sb_printf(&o, "[the output was %zu bytes and %d lines; the middle was left out above. The whole "
                           "output is in %s: use grep or view with an offset on it]\n",
@@ -504,9 +528,9 @@ static int job_new_id(void)
 
 static char *job_log_path(int id)
 {
-    char *dir = xasprintf("%s/jobs", data_dir());
+    char *dir = xasprintf("%s/jobs/%d", data_dir(), (int)getpid()); /* see the outputs */
     mkdir_p(dir);
-    char *path = xasprintf("%s/job_%d_%d.log", dir, (int)getpid(), id);
+    char *path = xasprintf("%s/job_%d.log", dir, id);
     free(dir);
     return path;
 }
@@ -687,7 +711,7 @@ static void job_add(int id, agent_t *owner, const char *cmd, pid_t pid, int fd, 
     pthread_attr_destroy(&at);
 }
 
-static int start_job(toolctx_t *c, const char *cmd)
+static int start_job(toolctx_t *c, const char *cmd, const sandbox_t *sb)
 {
     int id = job_new_id();
     char *path = job_log_path(id);
@@ -719,6 +743,14 @@ static int start_job(toolctx_t *c, const char *cmd)
         if (dn >= 0) dup2(dn, 0);
         dup2(ofd, 1);
         dup2(ofd, 2);
+        if (sb) {
+            int e = sandbox_enter(sb);
+            if (e) {
+                static const char m[] = "nuclear-agent: cannot set up the sandbox for this job\n";
+                if (write(2, m, sizeof(m) - 1) < 0) {}
+                _exit(126);
+            }
+        }
         if (c->cwd && chdir(c->cwd) < 0) _exit(127);
         execvp(argv[0], (char *const *)argv);
         _exit(127);

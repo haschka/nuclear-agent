@@ -1578,7 +1578,7 @@ static void run_live(agent_t *main, agent_t *j)
         }
         int ended = n - running;
         if (ended != prev_ended) due = news = 1;
-        if (news && (due || !running) && E.visits < CF.ensemble.live_max_visits) {
+        if (news && (due || !running) && (CF.ensemble.live_max_visits <= 0 || E.visits < CF.ensemble.live_max_visits)) {
             for (int i = 0; i < n; i++) E.calls_seen[i] = count_calls(E.workers[i]);
             prev_ended = ended;
             live_visit(main, j);

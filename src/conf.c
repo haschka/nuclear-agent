@@ -289,20 +289,46 @@ static void add_mcp(const char *name, json_object *o)
     }
 }
 
+static lsp_conf_t *lsp_slot(const char *name)
+{
+    for (int i = 0; i < CF.nlsps; i++)
+        if (!strcmp(CF.lsps[i].name, name)) return &CF.lsps[i];
+    if (!CF.lsps) CF.lsps = xcalloc(LSP_MAX, sizeof(lsp_conf_t));
+    if (CF.nlsps >= LSP_MAX) return NULL;
+    lsp_conf_t *l = &CF.lsps[CF.nlsps++];
+    memset(l, 0, sizeof(*l));
+    l->name = xstrdup(name);
+    sl_init(&l->args);
+    sl_init(&l->filetypes);
+    sl_init(&l->root_markers);
+    return l;
+}
+
+lsp_conf_t *conf_lsp_new(const char *name)
+{
+    for (int i = 0; i < CF.nlsps; i++)
+        if (!strcmp(CF.lsps[i].name, name) && !CF.lsps[i].removed) return NULL;
+    lsp_conf_t *l = lsp_slot(name);
+    if (!l) return NULL;
+    /* a deleted server of that name: its slot comes back empty (the old
+     * strings and options may still be read: kept) */
+    l->command = NULL;
+    sl_init(&l->args);
+    sl_init(&l->filetypes);
+    sl_init(&l->root_markers);
+    l->init_options = NULL;
+    l->disabled = 0;
+    l->origin = EO_NEW;
+    l->removed = 1;
+    return l;
+}
+
 static void add_lsp(const char *name, json_object *o)
 {
-    lsp_conf_t *l = NULL;
-    for (int i = 0; i < CF.nlsps; i++)
-        if (!strcmp(CF.lsps[i].name, name)) l = &CF.lsps[i];
-    if (!l) {
-        CF.lsps = xrealloc(CF.lsps, sizeof(lsp_conf_t) * (size_t)(CF.nlsps + 1));
-        l = &CF.lsps[CF.nlsps++];
-        memset(l, 0, sizeof(*l));
-        l->name = xstrdup(name);
-        sl_init(&l->args);
-        sl_init(&l->filetypes);
-        sl_init(&l->root_markers);
-    }
+    lsp_conf_t *l = lsp_slot(name);
+    if (!l) return;
+    l->origin = cur_origin;
+    l->removed = 0;
     set_str(&l->command, o, "command");
     set_list(&l->args, o, "args", 0);
     set_list(&l->filetypes, o, "filetypes", 0);
@@ -434,6 +460,13 @@ static int read_file_conf(const char *path, char **err)
     read_servers(root, "lsp", 1);
     CF.lsp_auto = jbool(root, "lsp_auto", CF.lsp_auto);
 
+    /* a project must not open more of the disk to the models itself */
+    json_object *acc = jget(root, "access");
+    if (acc && json_object_is_type(acc, json_type_object) && cur_origin != EO_PROJECT) {
+        set_list(&CF.access_read, acc, "read", 1);
+        set_list(&CF.access_write, acc, "write", 1);
+    }
+    if (cur_origin != EO_PROJECT) CF.unconfined = jbool(root, "unconfined", CF.unconfined);
     json_object *perm = jget(root, "permissions");
     if (perm) {
         CF.yolo = jbool(perm, "yolo", CF.yolo);
@@ -471,6 +504,18 @@ static int read_file_conf(const char *path, char **err)
 
 static char *user_conf_path(void) { return xasprintf("%s/config.json", config_dir()); }
 
+int conf_peek_unconfined(const char *explicit_path)
+{
+    char *p = explicit_path ? xstrdup(explicit_path) : user_conf_path();
+    char *txt = file_read(p, NULL);
+    free(p);
+    json_object *root = txt && *txt ? jparse(txt, NULL) : NULL;
+    free(txt);
+    int u = root && json_object_is_type(root, json_type_object) && jbool(root, "unconfined", 0);
+    if (root) json_object_put(root);
+    return u;
+}
+
 int conf_load(const char *explicit_path, char **err)
 {
     *err = NULL;
@@ -480,13 +525,13 @@ int conf_load(const char *explicit_path, char **err)
     CF.ensemble.diverse = 1;
     CF.ensemble.check_timeout = 300;
     CF.ensemble.live_every = 4;
-    CF.ensemble.live_max_visits = 12;
+    CF.ensemble.live_max_visits = 0; /* no limit */
     CF.team.rounds = 6;
     CF.skills.enabled = 1;
     CF.team.check_timeout = 300;
     CF.orchestra.max_parallel = 0; /* every slot of the worker endpoints */
     CF.lsp_auto = 1;
-    CF.max_steps = 200;
+    CF.max_steps = 0; /* no limit */
     CF.compact_at = 0.85;
     CF.tool_output_max = 30000;
     CF.mouse = 1;
@@ -534,7 +579,7 @@ int conf_load(const char *explicit_path, char **err)
     }
     if (CF.default_ep >= CF.neps) CF.default_ep = 0;
     if (CF.tool_output_max < 2000) CF.tool_output_max = 2000;
-    if (CF.max_steps < 1) CF.max_steps = 200;
+    if (CF.max_steps < 0) CF.max_steps = 0;
     if (CF.ensemble.n < 0) CF.ensemble.n = 0;
     if (CF.ensemble.rounds < 0) CF.ensemble.rounds = 0;
     if (CF.ensemble.live_every < 1) CF.ensemble.live_every = 1;
@@ -694,6 +739,116 @@ static json_object *mcp_to_json(const mcp_conf_t *m)
     return o;
 }
 
+/* ---- general settings changed in the settings pane ---------------------- */
+
+void conf_mark_changed(const char *key)
+{
+    if (!sl_has(&CF.changed, key)) sl_push(&CF.changed, key);
+}
+
+/* set "a.b.c" in root (objects made as needed); takes value */
+static void json_set_path(json_object *root, const char *key, json_object *value)
+{
+    char *k = xstrdup(key);
+    json_object *o = root;
+    char *save = NULL, *part = strtok_r(k, ".", &save);
+    while (part) {
+        char *next = strtok_r(NULL, ".", &save);
+        if (!next) {
+            json_object_object_add(o, part, value);
+            break;
+        }
+        json_object *c = jget(o, part);
+        if (!c || !json_object_is_type(c, json_type_object)) {
+            c = json_object_new_object();
+            json_object_object_add(o, part, c);
+        }
+        o = c;
+        part = next;
+    }
+    free(k);
+}
+
+static json_object *str_or_null(const char *s) { return s && *s ? json_object_new_string(s) : NULL; }
+
+/* the current value of a general key, NULL for null / unknown */
+static json_object *general_value(const char *k, int *known)
+{
+    *known = 1;
+    if (!strcmp(k, "mode")) return json_object_new_string(mode_name(CF.mode));
+    if (!strcmp(k, "max_steps")) return json_object_new_int(CF.max_steps);
+    if (!strcmp(k, "compact_at")) return json_object_new_double(CF.compact_at);
+    if (!strcmp(k, "tool_output_max")) return json_object_new_int(CF.tool_output_max);
+    if (!strcmp(k, "lsp_auto")) return json_object_new_boolean(CF.lsp_auto);
+    if (!strcmp(k, "permissions.yolo")) return json_object_new_boolean(CF.yolo);
+    if (!strcmp(k, "permissions.allowed_tools")) return names_json(&CF.allowed_tools);
+    if (!strcmp(k, "permissions.disabled_tools")) return names_json(&CF.disabled_tools);
+    if (!strcmp(k, "context_files")) return names_json(&CF.context_files);
+    if (!strcmp(k, "access.read")) return names_json(&CF.access_read);
+    if (!strcmp(k, "access.write")) return names_json(&CF.access_write);
+    if (!strcmp(k, "unconfined")) return json_object_new_boolean(CF.unconfined);
+    if (!strcmp(k, "skills.enabled")) return json_object_new_boolean(CF.skills.enabled);
+    if (!strcmp(k, "skills.paths")) return names_json(&CF.skills.paths);
+    if (!strcmp(k, "web_search.provider")) return str_or_null(CF.search.provider);
+    if (!strcmp(k, "web_search.url")) return str_or_null(CF.search.url);
+    if (!strcmp(k, "web_search.api_key")) return str_or_null(CF.search.api_key);
+    if (!strcmp(k, "shell")) return str_or_null(CF.shell);
+    if (!strcmp(k, "system_prompt_extra")) return str_or_null(CF.system_extra);
+    if (!strcmp(k, "ui.theme")) return str_or_null(CF.theme);
+    if (!strcmp(k, "ui.ascii")) return json_object_new_boolean(CF.ascii);
+    if (!strcmp(k, "ui.mouse")) return json_object_new_boolean(CF.mouse);
+    *known = 0;
+    return NULL;
+}
+
+/* write the changed general keys into root */
+static void put_changed(json_object *root)
+{
+    for (size_t i = 0; i < CF.changed.n; i++) {
+        const char *k = CF.changed.v[i];
+        if (str_starts(k, "access.") || !strcmp(k, "unconfined")) continue; /* only the global file: conf_save_team */
+        int known;
+        json_object *v = general_value(k, &known);
+        if (!known) continue;
+        if (!strcmp(k, "permissions.disabled_tools")) json_object_object_del(root, "disabled_tools"); /* the old place */
+        if (!strcmp(k, "web_search.api_key") && v) {
+            json_object *ws = jget(root, "web_search");
+            if (ws && json_object_is_type(ws, json_type_object)) json_object_object_del(ws, "api_key_env");
+        }
+        if (v) {
+            json_set_path(root, k, v);
+        } else {
+            /* null: remove the key */
+            const char *dot = strrchr(k, '.');
+            if (!dot) json_object_object_del(root, k);
+            else {
+                char *parent = xstrndup(k, (size_t)(dot - k));
+                json_object *o = jget(root, parent);
+                if (o && json_object_is_type(o, json_type_object)) json_object_object_del(o, dot + 1);
+                free(parent);
+            }
+        }
+    }
+}
+
+/* a language server as written in the "lsp" section; one that only
+ * switches off a built-in server is {"disabled": true} */
+static json_object *lsp_to_json(const lsp_conf_t *l)
+{
+    json_object *o = json_object_new_object();
+    if (l->disabled && !l->filetypes.n) {
+        json_object_object_add(o, "disabled", json_object_new_boolean(1));
+        return o;
+    }
+    if (!str_empty(l->command)) json_object_object_add(o, "command", json_object_new_string(l->command));
+    if (l->args.n) json_object_object_add(o, "args", names_json(&l->args));
+    if (l->filetypes.n) json_object_object_add(o, "filetypes", names_json(&l->filetypes));
+    if (l->root_markers.n) json_object_object_add(o, "root_markers", names_json(&l->root_markers));
+    if (l->init_options) json_object_object_add(o, "init_options", json_object_get(l->init_options));
+    if (l->disabled) json_object_object_add(o, "disabled", json_object_new_boolean(1));
+    return o;
+}
+
 /* rewrite one file: its endpoints (and, for the primary file, the team) */
 static int save_file(const char *path, int origin, int primary, char **err)
 {
@@ -727,6 +882,19 @@ static int save_file(const char *path, int origin, int primary, char **err)
         if (any || jget(root, key)) json_object_object_add(root, key, ms);
         else json_object_put(ms);
     }
+    /* its language servers */
+    {
+        json_object *ls = json_object_new_object();
+        int any = 0;
+        for (int i = 0; i < CF.nlsps; i++) {
+            lsp_conf_t *l = &CF.lsps[i];
+            if (l->removed || !(l->origin == origin || (primary && l->origin == EO_NEW))) continue;
+            json_object_object_add(ls, l->name, lsp_to_json(l));
+            any = 1;
+        }
+        if (any || jget(root, "lsp")) json_object_object_add(root, "lsp", ls);
+        else json_object_put(ls);
+    }
     if (primary) {
         if (CF.default_ep < CF.neps && !CF.eps[CF.default_ep].removed)
             json_object_object_add(root, "default", json_object_new_string(CF.eps[CF.default_ep].name));
@@ -742,6 +910,10 @@ static int save_file(const char *path, int origin, int primary, char **err)
         json_object_object_add(en, "rounds", json_object_new_int(CF.ensemble.rounds));
         json_object_object_add(en, "auto_apply", json_object_new_boolean(CF.ensemble.auto_apply));
         json_object_object_add(en, "diverse", json_object_new_boolean(CF.ensemble.diverse));
+        json_object_object_add(en, "n", json_object_new_int(CF.ensemble.n));
+        json_object_object_add(en, "check_timeout", json_object_new_int(CF.ensemble.check_timeout));
+        json_object_object_add(en, "live_every", json_object_new_int(CF.ensemble.live_every));
+        json_object_object_add(en, "live_max_visits", json_object_new_int(CF.ensemble.live_max_visits));
         if (CF.ensemble.test_command && *CF.ensemble.test_command)
             json_object_object_add(en, "test_command", json_object_new_string(CF.ensemble.test_command));
         else
@@ -773,6 +945,7 @@ static int save_file(const char *path, int origin, int primary, char **err)
         json_object_object_add(tm, "candidates", json_object_new_int(CF.team.candidates));
         json_object_object_add(tm, "budget", json_object_new_int(CF.team.budget));
         json_object_object_add(tm, "check_timeout", json_object_new_int(CF.team.check_timeout));
+        put_changed(root);
     }
     /* keys typed in the settings are stored in the file: only for its owner */
     int has_key = 0;
@@ -815,6 +988,8 @@ int conf_save_team(char **where, char **err)
             if (CF.eps[i].origin != EO_EXPLICIT) CF.eps[i].origin = EO_NEW;
         for (int i = 0; i < CF.nmcps; i++)
             if (CF.mcps[i].origin != EO_EXPLICIT) CF.mcps[i].origin = EO_NEW;
+        for (int i = 0; i < CF.nlsps; i++)
+            if (CF.lsps[i].origin != EO_EXPLICIT) CF.lsps[i].origin = EO_NEW;
         r = save_file(explicit_path_s, EO_EXPLICIT, 1, err);
         sb_add(&w, explicit_path_s);
     } else {
@@ -827,6 +1002,8 @@ int conf_save_team(char **where, char **err)
         /* a deleted global MCP server counts too: the file must lose it */
         for (int i = 0; i < CF.nmcps; i++)
             if (CF.mcps[i].origin == EO_GLOBAL) any_global = 1;
+        for (int i = 0; i < CF.nlsps; i++)
+            if (CF.lsps[i].origin == EO_GLOBAL) any_global = 1;
         if (any_global || !prim_is_project) {
             r = save_file(g, EO_GLOBAL, !prim_is_project, err);
             sb_add(&w, g);
@@ -843,7 +1020,21 @@ int conf_save_team(char **where, char **err)
             if (CF.eps[i].origin == EO_NEW) CF.eps[i].origin = to;
         for (int i = 0; i < CF.nmcps; i++)
             if (CF.mcps[i].origin == EO_NEW) CF.mcps[i].origin = to;
+        for (int i = 0; i < CF.nlsps; i++)
+            if (CF.lsps[i].origin == EO_NEW) CF.lsps[i].origin = to;
     }
+    /* the access lists go to the global (or --config) file only: a project
+     * file cannot open more of the disk */
+    for (size_t i = 0; !r && i < CF.changed.n; i++)
+        if (str_starts(CF.changed.v[i], "access.") || !strcmp(CF.changed.v[i], "unconfined")) {
+            int known;
+            json_object *v = general_value(CF.changed.v[i], &known);
+            if (v && conf_save_setting(CF.changed.v[i], v) < 0) {
+                *err = xasprintf("cannot write the access lists to the global configuration");
+                r = -1;
+            }
+        }
+    if (!r) sl_free(&CF.changed);
     if (!r && saved_key_in == EO_PROJECT)
         sb_add(&w, " (it holds an API key now: keep .nuclear-agent.json out of git)");
     else if (!r && saved_key_in >= 0)
@@ -899,7 +1090,7 @@ const char *conf_example(void)
            "  \"ensemble\": { \"workers\": [], \"n\": 0, \"judge\": null, \"rounds\": 0,\n"
            "                \"diverse\": true, \"test_command\": null, \"check_timeout\": 300,\n"
            "                \"isolation\": \"copy\", \"auto_apply\": false,\n"
-           "                \"judge_mode\": \"end\", \"live_every\": 4, \"live_max_visits\": 12 },\n"
+           "                \"judge_mode\": \"end\", \"live_every\": 4, \"live_max_visits\": 0 },\n"
            "  \"orchestra\": { \"master\": null, \"workers\": [], \"max_parallel\": 0 },\n"
            "  \"team\": { \"plan\": null, \"ideate\": [], \"solve\": null, \"review\": null,\n"
            "            \"repair\": null, \"test_command\": null, \"ideators\": 0, \"solvers\": 0,\n"
@@ -919,7 +1110,9 @@ const char *conf_example(void)
            "    \"allowed_tools\": [\"bash:git status*\", \"bash:make*\"],\n"
            "    \"disabled_tools\": [\"sourcegraph\"]\n"
            "  },\n"
-           "  \"max_steps\": 200,\n"
+           "  \"access\": { \"read\": [], \"write\": [] },\n"
+           "  \"unconfined\": false,\n"
+           "  \"max_steps\": 0,\n"
            "  \"compact_at\": 0.85,\n"
            "  \"tool_output_max\": 30000,\n"
            "  \"ui\": { \"theme\": \"default\", \"ascii\": false, \"mouse\": true }\n"
@@ -941,7 +1134,7 @@ char *conf_write_example(void)
 /* key like "permissions.yolo" */
 int conf_save_setting(const char *key, json_object *value)
 {
-    char *p = user_conf_path();
+    char *p = explicit_path_s ? xstrdup(explicit_path_s) : user_conf_path();
     size_t len;
     char *txt = file_read(p, &len);
     json_object *root = txt ? jparse(txt, NULL) : json_object_new_object();

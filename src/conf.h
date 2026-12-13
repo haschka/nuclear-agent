@@ -76,8 +76,11 @@ typedef struct {
     strlist filetypes;    /* extensions without dot: "c", "h", "cpp" */
     strlist root_markers; /* "compile_commands.json", ".git" */
     json_object *init_options;
-    int disabled;
+    int disabled;    /* with no file types: only switches off the built-in server of that name */
+    int origin;      /* EO_*: the file it came from */
+    int removed;     /* deleted in the settings (the slot stays) */
 } lsp_conf_t;
+#define LSP_MAX 64       /* LSP server slots: allocated once, so pointers stay valid */
 
 typedef struct {
     endpoint_t *eps;
@@ -95,6 +98,11 @@ typedef struct {
                               "mcp_github_*" */
     strlist disabled_tools;/* the filter: never offered to a model (globs) */
     strlist context_files; /* AGENTS.md, CRUSH.md, ... read into the prompt */
+    strlist access_read;   /* directories outside the project the models may read */
+    strlist access_write;  /* ... and change; both only from the global (or --config) file */
+    int unconfined;        /* meta-yolo: no trust question, no access checks, no sandbox,
+                              no directory questions, yolo on (for an agent that already
+                              runs in a sandboxed VM); global (or --config) file only */
 
     int mode;              /* start mode */
     struct {
@@ -106,7 +114,7 @@ typedef struct {
         int auto_apply;    /* ISO_COPY: apply the winner's changes without asking */
         int live;          /* judge_mode "live": the judge watches and steers the workers */
         int live_every;    /* worker model calls between the judge's looks (4) */
-        int live_max_visits; /* looks at most (12) */
+        int live_max_visits; /* looks at most (0: no limit) */
         int diverse;       /* every worker gets another approach (1) */
         char *test_command; /* run in every candidate's copy before the vote, NULL: none */
         int check_timeout; /* seconds per check run (300) */
@@ -135,7 +143,7 @@ typedef struct {
         strlist paths;     /* more directories with <skill>/SKILL.md */
     } skills;
 
-    int max_steps;         /* model calls per turn before asking to continue (200) */
+    int max_steps;         /* model calls per turn before asking to continue (0: no limit) */
     double compact_at;     /* summarise when the context is this full (0.85), 0 off */
     int tool_output_max;   /* bytes of tool output passed to the model (30000) */
     struct {
@@ -149,6 +157,8 @@ typedef struct {
     char *shell;           /* for the bash tool: "bash" */
     char *system_extra;    /* appended to the system prompt */
     strlist paths;         /* config files that were read */
+    strlist changed;       /* general keys ("max_steps", "ui.theme", ...) changed in the
+                              settings pane: conf_save_team writes them */
 } conf_t;
 
 extern conf_t CF;
@@ -156,6 +166,9 @@ extern conf_t CF;
 /* load the configuration (defaults when there is no file); 0 ok, -1 with
  * *err set (malloc'd) for an unreadable or invalid file */
 int conf_load(const char *explicit_path, char **err);
+/* "unconfined" of the global (or explicit) file, read before the trust
+ * question (which conf_load must follow) */
+int conf_peek_unconfined(const char *explicit_path);
 endpoint_t *conf_endpoint(const char *name); /* NULL if unknown */
 int conf_endpoint_index(const char *name);   /* -1 if unknown */
 /* the model id actually sent for ep */
@@ -175,8 +188,15 @@ mcp_conf_t *conf_mcp_new(const char *name);
  * (marked; agents are moved by the caller), and writing endpoints and the
  * team settings back; *where gets the files written. 0 ok */
 endpoint_t *conf_endpoint_new(void);
+/* the settings pane: a new language server like conf_mcp_new (origin
+ * EO_NEW, removed until the caller clears it); NULL when the name is taken
+ * or all LSP_MAX slots are used */
+lsp_conf_t *conf_lsp_new(const char *name);
 void conf_endpoint_remove(endpoint_t *e);
 int conf_save_team(char **where, char **err);
+/* the settings pane changed a general key (as in the file: "max_steps",
+ * "permissions.yolo", "ui.theme", ...): saved with the endpoints */
+void conf_mark_changed(const char *key);
 /* the file new endpoints and team settings are saved to */
 const char *conf_primary_path(void);
 #define EP_LIVE(e) (!(e)->removed)

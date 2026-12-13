@@ -9,6 +9,7 @@ ACLOCAL_AMFLAGS = -I m4
 bin_PROGRAMS = nuclear-agent
 
 nuclear_agent_SOURCES = \
+	src/access.c src/access.h \
 	src/agent.c src/agent.h \
 	src/app.c src/app.h \
 	src/conf.c src/conf.h \
@@ -26,6 +27,7 @@ nuclear_agent_SOURCES = \
 	src/tools.c src/tools.h \
 	src/tools_fs.c src/tools_sh.c src/tools_web.c \
 	src/ui.c src/ui.h \
+	src/sandbox.c src/sandbox.h \
 	src/util.c src/util.h
 
 nuclear_agent_CPPFLAGS = -DNA_VERSION='"$(PACKAGE_VERSION)"'

@@ -16,6 +16,8 @@
 #define _GNU_SOURCE
 #include "lsp.h"
 
+#include "access.h"
+
 #include "agent.h"
 #include "conf.h"
 #include "diff.h"
@@ -47,11 +49,20 @@
 typedef struct {
     char *name, *command;
     strlist args, exts, markers;
-    json_object *init_options; /* owned by the configuration */
+    json_object *init_options; /* a reference of its own */
 } ldef_t;
 
-static ldef_t *defs;
-static int ndefs;
+/* the definitions in use: replaced as a whole by lsp_reconfigure (read
+ * without a lock, so a set is never changed or freed once published:
+ * servers and running tools may still point into an old one) */
+typedef struct {
+    ldef_t *v;
+    int n;
+} defset_t;
+
+static defset_t *DS;
+
+static defset_t *cur_defs(void) { return __atomic_load_n(&DS, __ATOMIC_ACQUIRE); }
 
 static const struct {
     const char *name;
@@ -81,18 +92,18 @@ static void split_words(strlist *l, const char *s)
     free(d);
 }
 
-static ldef_t *def_for_ext(const char *ext)
+static ldef_t *def_for_ext(defset_t *ds, const char *ext)
 {
-    for (int i = 0; i < ndefs; i++)
-        for (size_t k = 0; k < defs[i].exts.n; k++)
-            if (str_ieq(defs[i].exts.v[k], ext)) return &defs[i];
+    for (int i = 0; ds && i < ds->n; i++)
+        for (size_t k = 0; k < ds->v[i].exts.n; k++)
+            if (str_ieq(ds->v[i].exts.v[k], ext)) return &ds->v[i];
     return NULL;
 }
 
-static ldef_t *def_add(const char *name, const char *command)
+static ldef_t *def_add(defset_t *ds, const char *name, const char *command)
 {
-    defs = xrealloc(defs, sizeof(ldef_t) * (size_t)(ndefs + 1));
-    ldef_t *d = &defs[ndefs++];
+    ds->v = xrealloc(ds->v, sizeof(ldef_t) * (size_t)(ds->n + 1));
+    ldef_t *d = &ds->v[ds->n++];
     memset(d, 0, sizeof(*d));
     d->name = xstrdup(name);
     d->command = xstrdup(command);
@@ -104,18 +115,20 @@ static ldef_t *def_add(const char *name, const char *command)
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 
-static void do_init(void)
+/* the definitions from the configuration (read on the UI thread) */
+static defset_t *build_defs(void)
 {
-    strlist off;
-    sl_init(&off);
+    defset_t *ds = xcalloc(1, sizeof(*ds));
+    /* every configured name, disabled ones too: a built-in server of that
+     * name is replaced (or switched off) by it */
+    strlist named;
+    sl_init(&named);
     for (int i = 0; i < CF.nlsps; i++) {
         lsp_conf_t *c = &CF.lsps[i];
-        if (c->disabled) {
-            sl_push(&off, c->name ? c->name : "");
-            continue;
-        }
-        if (!c->command || !*c->command) continue;
-        ldef_t *d = def_add(c->name ? c->name : c->command, c->command);
+        if (c->removed) continue;
+        sl_push(&named, c->name ? c->name : "");
+        if (c->disabled || !c->command || !*c->command) continue;
+        ldef_t *d = def_add(ds, c->name ? c->name : c->command, c->command);
         for (size_t k = 0; k < c->args.n; k++) sl_push(&d->args, c->args.v[k]);
         for (size_t k = 0; k < c->filetypes.n; k++) {
             const char *e = c->filetypes.v[k];
@@ -123,29 +136,32 @@ static void do_init(void)
         }
         for (size_t k = 0; k < c->root_markers.n; k++) sl_push(&d->markers, c->root_markers.v[k]);
         if (!d->markers.n) sl_push(&d->markers, ".git");
-        d->init_options = c->init_options;
+        d->init_options = c->init_options ? json_object_get(c->init_options) : NULL;
     }
     if (CF.lsp_auto) {
         for (size_t i = 0; i < ARRAY_LEN(autos); i++) {
-            if (sl_has(&off, autos[i].name)) continue;
+            if (sl_has(&named, autos[i].name)) continue;
             strlist ex;
             sl_init(&ex);
             split_words(&ex, autos[i].exts);
             /* a server for these files already: configured, or an earlier
              * alternative (pylsp before pyright) */
-            int taken = ex.n && def_for_ext(ex.v[0]);
+            int taken = ex.n && def_for_ext(ds, ex.v[0]);
             if (taken || !have_prog(autos[i].argv[0])) {
                 sl_free(&ex);
                 continue;
             }
-            ldef_t *d = def_add(autos[i].name, autos[i].argv[0]);
+            ldef_t *d = def_add(ds, autos[i].name, autos[i].argv[0]);
             for (int k = 1; k < 3 && autos[i].argv[k]; k++) sl_push(&d->args, autos[i].argv[k]);
             d->exts = ex;
             split_words(&d->markers, autos[i].markers);
         }
     }
-    sl_free(&off);
+    sl_free(&named);
+    return ds;
 }
+
+static void do_init(void) { __atomic_store_n(&DS, build_defs(), __ATOMIC_RELEASE); }
 
 void lsp_init(void) { pthread_once(&init_once, do_init); }
 
@@ -160,7 +176,7 @@ static ldef_t *def_for_path(const char *path)
 {
     lsp_init();
     const char *e = path_ext(path);
-    return e ? def_for_ext(e) : NULL;
+    return e ? def_for_ext(cur_defs(), e) : NULL;
 }
 
 static const char *language_id(const char *path)
@@ -408,6 +424,7 @@ typedef struct srv {
     ldiag_t *diags;
     long seq;
     int dead, stopping;
+    int retired; /* dropped by lsp_reconfigure: never started again */
 } srv_t;
 
 static pthread_mutex_t L = PTHREAD_MUTEX_INITIALIZER;
@@ -920,6 +937,11 @@ static srv_t *srv_for(const char *path, char **err)
     }
     free(root);
     while (s->state == S_STARTING) cv_wait(200);
+    if (s->retired) {
+        if (err) *err = xstrdup("the language servers were just reconfigured; try again");
+        pthread_mutex_unlock(&L);
+        return NULL;
+    }
     if (s->state == S_READY) {
         pthread_mutex_unlock(&L);
         return s;
@@ -1256,7 +1278,8 @@ static int get_pos(toolctx_t *c, json_object *args, lpos_t *p)
         tool_err(c, "file_path is required");
         return -1;
     }
-    p->path = tool_path(c, fp);
+    p->path = tool_path_access(c, fp, 0);
+    if (!p->path) return -1;
     size_t len = 0;
     char *text = file_read(p->path, &len);
     if (!text) {
@@ -1554,7 +1577,8 @@ static int t_symbols(toolctx_t *c, json_object *args, tool_t *t)
     const char *query = jstr(args, "query");
     char *err = NULL;
     if (fp && *fp && !(query && *query)) {
-        char *path = tool_path(c, fp);
+        char *path = tool_path_access(c, fp, 0);
+        if (!path) return -1;
         srv_t *s = srv_for(path, &err);
         if (!s || doc_sync(s, path, 0, &err) < 0) {
             tool_err(c, "%s", err ? err : "no language server");
@@ -1592,7 +1616,8 @@ static int t_symbols(toolctx_t *c, json_object *args, tool_t *t)
     srv_t *list[32];
     int nl = 0;
     if (fp && *fp) {
-        char *path = tool_path(c, fp);
+        char *path = tool_path_access(c, fp, 0);
+        if (!path) return -1;
         srv_t *s = srv_for(path, &err);
         free(path);
         if (!s) {
@@ -1858,6 +1883,13 @@ static int t_rename(toolctx_t *c, json_object *args, tool_t *t)
         }
     }
     if (res) json_object_put(res);
+    for (int i = 0; i < nf && !err; i++) {
+        char *why = NULL;
+        if (access_check(c->agent, fv[i].path, 1, &why) < 0) {
+            err = xasprintf("the rename would change a file you may not change: %s", why);
+            free(why);
+        }
+    }
     for (int i = 0; i < nf && !err; i++) fe_apply(&fv[i], &err);
     if (err) {
         tool_err(c, "%s", err);
@@ -1952,7 +1984,8 @@ static int t_diagnostics(toolctx_t *c, json_object *args, tool_t *t)
     const char *fp = targ(args, k_path);
     char *err = NULL;
     if (fp && *fp) {
-        char *path = tool_path(c, fp);
+        char *path = tool_path_access(c, fp, 0);
+        if (!path) return -1;
         srv_t *s = srv_for(path, &err);
         if (!s) {
             tool_err(c, "%s", err ? err : "no language server");
@@ -2198,4 +2231,97 @@ int lsp_diag_count(int i)
         for (ldiag_t *d = srvs[i]->diags; d; d = d->next) c += diag_count_sev(d->diags, 2);
     pthread_mutex_unlock(&L);
     return c;
+}
+
+/* ======================================================================
+ * the settings pane
+ * ====================================================================== */
+
+int lsp_preset_count(void) { return (int)ARRAY_LEN(autos); }
+const char *lsp_preset_name(int i) { return i >= 0 && i < (int)ARRAY_LEN(autos) ? autos[i].name : ""; }
+const char *lsp_preset_command(int i) { return i >= 0 && i < (int)ARRAY_LEN(autos) ? autos[i].argv[0] : ""; }
+const char *lsp_preset_filetypes(int i) { return i >= 0 && i < (int)ARRAY_LEN(autos) ? autos[i].exts : ""; }
+
+int lsp_preset_find(const char *name)
+{
+    for (int i = 0; name && i < (int)ARRAY_LEN(autos); i++)
+        if (!strcmp(autos[i].name, name)) return i;
+    return -1;
+}
+
+void lsp_preset(int i, char **command, strlist *args, strlist *exts, strlist *markers)
+{
+    if (i < 0 || i >= (int)ARRAY_LEN(autos)) return;
+    *command = xstrdup(autos[i].argv[0]);
+    for (int k = 1; k < 3 && autos[i].argv[k]; k++) sl_push(args, autos[i].argv[k]);
+    split_words(exts, autos[i].exts);
+    split_words(markers, autos[i].markers);
+}
+
+int lsp_defined(const char *name)
+{
+    defset_t *ds = cur_defs();
+    for (int i = 0; ds && i < ds->n; i++)
+        if (!strcmp(ds->v[i].name, name)) return 1;
+    return 0;
+}
+
+int lsp_status(const char *name, int *running, char **err)
+{
+    static const int rank[] = {0, 2, 3, 1}; /* off < failed < starting < ready */
+    int best = S_OFF, n = 0;
+    if (err) *err = NULL;
+    pthread_mutex_lock(&L);
+    for (int i = 0; i < nsrvs; i++) {
+        srv_t *s = srvs[i];
+        if (strcmp(s->def->name, name)) continue;
+        if (s->state == S_READY || s->state == S_STARTING) n++;
+        if (s->state == S_FAILED && err && !*err && s->err) *err = xstrdup(s->err);
+        if (rank[s->state] > rank[best]) best = s->state;
+    }
+    pthread_mutex_unlock(&L);
+    if (running) *running = n;
+    return best;
+}
+
+/* stop the servers of a definition name (NULL: all); they start again
+ * when next needed. The number stopped */
+int lsp_restart(const char *name)
+{
+    srv_t **list;
+    int n = 0;
+    pthread_mutex_lock(&L);
+    list = xcalloc((size_t)(nsrvs ? nsrvs : 1), sizeof(srv_t *));
+    for (int i = 0; i < nsrvs; i++)
+        if (!name || !strcmp(srvs[i]->def->name, name)) list[n++] = srvs[i];
+    pthread_mutex_unlock(&L);
+    for (int i = 0; i < n; i++) {
+        srv_stop(list[i]);
+        pthread_mutex_lock(&L);
+        list[i]->state = S_OFF;
+        free(list[i]->err);
+        list[i]->err = NULL;
+        pthread_mutex_unlock(&L);
+    }
+    free(list);
+    return n;
+}
+
+void lsp_reconfigure(void)
+{
+    lsp_init();
+    /* the running servers are retired (still allocated: a tool may hold
+     * one) and stopped; the new definitions start theirs when needed */
+    srv_t **old;
+    int n;
+    pthread_mutex_lock(&L);
+    old = srvs;
+    n = nsrvs;
+    srvs = NULL;
+    nsrvs = 0;
+    for (int i = 0; i < n; i++) old[i]->retired = 1;
+    __atomic_store_n(&DS, build_defs(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&L);
+    for (int i = 0; i < n; i++) srv_stop(old[i]);
+    app_wake();
 }

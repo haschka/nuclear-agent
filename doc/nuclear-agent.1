@@ -16,7 +16,9 @@ works on the code in the current directory with language models served by
 OpenAI-compatible chat endpoints (llama.cpp, vLLM, SGLang, qe, ...). The
 model reads and changes files, runs commands, searches code and the web,
 asks language servers and MCP servers, and keeps a task list. Every tool
-that changes something asks you first, unless yolo mode is on.
+that changes something asks you first, unless yolo mode is on. The
+directory must be trusted at the start, and the models reach only it and
+/tmp (see \fBTRUST AND ACCESS\fR).
 .PP
 It works in four modes:
 .TP
@@ -109,6 +111,20 @@ run all tools without asking.
 .BR \-C ", " \-\-cwd " " \fIDIR\fR
 work in \fIDIR\fR.
 .TP
+.B \-\-trust
+trust the directory for this run without asking (see TRUST AND ACCESS).
+.TP
+.BI \-\-allow\-read " DIR"
+let the models read \fIDIR\fR too, for this run (repeatable).
+.TP
+.BI \-\-allow\-write " DIR"
+let the models read and change \fIDIR\fR too, for this run (repeatable).
+.TP
+.BR \-\-unconfined ", " \-\-meta\-yolo
+meta-yolo: no trust question, no access checks, no sandbox, no question
+for directories, and yolo on. Only for an agent that already runs in a
+sandboxed virtual machine.
+.TP
 .BI \-\-config " FILE"
 read only this configuration file (an empty file is fine).
 .TP
@@ -137,7 +153,8 @@ interactive session.
 .TP
 .B top bar
 the mode tabs, the endpoint of the agent shown, state pills (READY, WAIT,
-THINK, WRITE, CALL, TOOL, ASK, ERROR, YOLO), how full the context is, the
+THINK, WRITE, CALL, TOOL, ASK, ERROR, YOLO, or UNCONFINED in meta-yolo
+mode), how full the context is, the
 phase of an ensemble, the time.
 .TP
 .B side pane
@@ -185,14 +202,14 @@ C\-x i	attach an image
 C\-x m	switch the mode
 C\-x e	switch the endpoint
 C\-x o, M\-1 .. M\-9	show another agent
-C\-x y	yolo mode on/off
+C\-x y	yolo mode on/off (directories outside the project still ask)
 C\-x t	switch tools on/off for this session
 C\-x s	sessions
 C\-x n	a new session
 C\-x c	compact the conversation
 C\-x j	background jobs: list, live output, stop (k)
 C\-x &	move the running command to the background
-F3	settings: endpoints and teams
+F3	settings: endpoints, general settings, teams, MCP and language servers
 C\-x 1	side pane on/off
 M\-x	all commands, with completion
 F1	help
@@ -232,8 +249,8 @@ One agent on one endpoint runs the agent loop: the request (system prompt,
 tools and the whole conversation) goes to the model; its answer streams in;
 if it called tools, they run (reading tools at once, the others after your
 approval) and their results go back to the model; this repeats until the
-model answers without a tool call, until \fBmax_steps\fR model calls, or
-until C\-g. The model may start read-only research subagents with the
+model answers without a tool call, until \fBmax_steps\fR model calls (if
+set; no limit by default), or until C\-g. The model may start read-only research subagents with the
 \fBagent\fR and \fBagentic_fetch\fR tools.
 .SS ensemble
 Every message runs a pipeline:
@@ -357,17 +374,59 @@ task, the team 15 to 40 minutes.
 .PP
 The README has diagrams of the modes.
 .SH SETTINGS
-F3 opens the settings: the endpoints (edit with RET, a add, d delete, t
-test the connection, m use for the main agent or master), the ensemble
-team (workers, judge, isolation, judge mode), the orchestra team
-(master, subagent endpoints), the team mode (an endpoint per role, test
-command, ideators, lanes, rounds, candidates, time budget) and the MCP servers (RET edits one: name, type,
-command, arguments, environment, URL, headers, timeout, enabled; a adds
-one, d deletes one, t reconnects it; a changed server reconnects at once
-and its tools are replaced). s saves them back to the configuration
-files. Changes apply in the running session: an agent moves to another
-endpoint before its next request, compacting its conversation first on the
-old endpoint when the new context is smaller.
+F3 opens the settings. RET edits the selected row, a adds, d deletes, e
+switches a server on or off, t tests an endpoint or restarts a server, m
+makes an endpoint the main agent's (the master's in the orchestra mode),
+s saves, C\-g closes (asking whether to save changes).
+.TP
+.B endpoints
+name, URL, model, API key or the variable that holds it, description,
+context window, parallel requests, max tokens, sampling (temperature, top
+p, top k, min p, presence and repeat penalty), thinking, reasoning effort,
+images, native tool calls, sending thinking back, timeouts; with a
+connection test.
+.TP
+.B General
+start mode, model calls per turn (\fBmax_steps\fR, 0: no limit), when to
+compact, tool output size, yolo, unconfined (meta-yolo; confirmed in a
+dialog), allowed and disabled tools, the directories outside the project
+the models may read or change, the trusted directories (saved at once),
+context files, built-in language servers (applied at once), skills and
+their paths, web search, shell, extra system prompt, theme, ASCII and
+mouse (theme, ASCII, mouse and skills after a restart). Only the keys
+changed here are saved; the access lists and unconfined always go to the
+global file.
+.TP
+.B ensemble, orchestra and team
+the ensemble's workers (a count per endpoint), judge, isolation, judge
+mode, debate rounds, approaches, test command, check timeout, workers
+when none are listed, and how often and how many times a live judge looks
+(\fBlive_max_visits\fR, 0: no limit); the orchestra's master, subagent
+endpoints and parallelism; the team mode's endpoint per role, test
+command, ideators, lanes, rounds, candidates, time budget and test
+timeout.
+.TP
+.B MCP servers
+name, type, command, arguments, environment, working directory, URL,
+headers, timeout, enabled. A changed server reconnects at once and its
+tools are replaced.
+.TP
+.B language servers
+your own ones and the built-in ones, each with its file types and state
+(running, starting, failed, ready, switched off, not installed). The form:
+name, command, arguments, file types, root markers, init options (a JSON
+object, checked), enabled; its title says whether the command is
+installed, and words typed after the program move to the arguments.
+Editing a built-in server makes it your own entry; a adds one (your own,
+or based on a built-in one); d deletes your own (the built-in one of that
+name comes back) or switches a built-in one off. Running servers restart
+when next needed.
+.PP
+s saves endpoints, MCP and language servers back to the files they came
+from, the rest to the project's \fI.nuclear-agent.json\fR if there is one,
+else to the global file. Changes apply in the running session: an agent
+moves to another endpoint before its next request, compacting its
+conversation first on the old endpoint when the new context is smaller.
 .SH CONFIGURATION
 .I ~/.config/nuclear-agent/config.json
 is read first, then
@@ -470,7 +529,7 @@ endpoint as its slots allow, at most 8; 3 on a single endpoint),
 \fBjudge\fR, \fBrounds\fR
 (default 1), \fBisolation\fR ("readonly" or "copy"), \fBauto_apply\fR,
 \fBjudge_mode\fR ("end" or "live"), \fBlive_every\fR (default 4),
-\fBlive_max_visits\fR (default 12), \fBdiverse\fR (default true: every
+\fBlive_max_visits\fR (default 0: no limit), \fBdiverse\fR (default true: every
 worker starts from another approach), \fBtest_command\fR (run in every
 candidate before the vote), \fBcheck_timeout\fR (seconds, default 300).
 .TP
@@ -500,9 +559,12 @@ local server (stdio); \fBtype\fR "http" or "sse", \fBurl\fR,
 started, so saving from the settings keeps it.
 .TP
 .B lsp
-language servers by name with \fBcommand\fR, \fBargs\fR and
-\fBfiletypes\fR; clangd, pylsp, rust-analyzer, gopls and others are used
-when installed.
+language servers by name with \fBcommand\fR, \fBargs\fR,
+\fBfiletypes\fR, \fBroot_markers\fR, \fBinit_options\fR and \fBdisabled\fR;
+clangd, pylsp, rust-analyzer, gopls and others are used when installed
+(\fBlsp_auto\fR, default true). An entry with the name of a built-in
+server replaces it; \fB{"disabled": true}\fR alone switches it off. All
+of this can be edited in the settings (F3).
 .TP
 .B permissions
 \fByolo\fR, \fBallowed_tools\fR (patterns that never ask), and
@@ -514,7 +576,8 @@ the share of the context window at which the conversation is summarized
 (default 0.85; 0: never).
 .TP
 .B max_steps
-model calls in one turn (default 200).
+model calls in one turn before the agent stops and waits for a message
+(default 0: no limit).
 .TP
 .B tool_output_max
 characters of a tool result sent to the model (default 30000).
@@ -529,13 +592,59 @@ captcha.
 .TP
 .B context_files, system_prompt_extra
 more instruction files to read, text added to the system prompt.
+.TP
+.B access
+\fBread\fR and \fBwrite\fR: directories outside the project the models
+may read, or read and change. Read only from the global configuration (or
+\fB\-\-config\fR), never from a project's \fI.nuclear-agent.json\fR.
+.TP
+.B unconfined
+meta-yolo (see \fBTRUST AND ACCESS\fR); also only from the global file.
+.SH TRUST AND ACCESS
+At the start nuclear-agent asks whether the directory is trusted, before it
+reads anything in it: its \fIAGENTS.md\fR, \fI.nuclear-agent.json\fR and
+skills steer the agent. "yes" remembers the directory (with everything below
+it) in \fI~/.config/nuclear-agent/trusted\fR, "only this time" asks again
+next time, "no" quits. The question is asked on the terminal, also in print
+mode; without a terminal an untrusted directory is refused (pass
+\fB\-\-trust\fR).
+.PP
+The models can read and change files only in the project directory and in
+/tmp, where only the user's own files and directories count. The file tools
+check the real path (symbolic links resolved). Shell commands run in a
+sandbox (a user and a mount namespace, no root needed) in which the system
+directories (/usr, /etc, /opt, /var, ...) are visible read-only, /tmp and
+the project are writable, and nothing else exists: no home directories,
+/root, /mnt or /media. Where namespaces are not available, every shell
+command asks first, also in yolo mode.
+.PP
+For anything else the model calls \fBrequest_access\fR, which it is told to
+do only when the user asked for work there. The user is always asked, also
+in yolo mode: allow for the session, allow always (saved in \fBaccess\fR of
+the global configuration), or deny. The settings (F3, General) edit the
+allowed and the trusted directories; \fB\-\-allow\-read\fR and
+\fB\-\-allow\-write\fR allow more for one run.
+.PP
+Limits: in /tmp, shell commands can also read other users' files that are
+readable for everyone (the file tools refuse them). MCP and language
+servers are not confined: they are programs the user configured.
+.PP
+Yolo mode does not change any of this: a directory outside the project
+still asks. Unconfined mode (meta-yolo: \fB\-\-unconfined\fR,
+\fB"unconfined": true\fR in the global configuration, or the settings,
+with a confirmation) drops the confinement as well: no trust question, no
+access checks, no sandbox, \fBrequest_access\fR grants at once, and yolo is
+on. It is meant for an agent that already runs in a sandboxed virtual
+machine. The top bar shows UNCONFINED.
 .SH PERMISSIONS
 Tools that only read (view, ls, glob, grep, fetch, web_search, lsp_*, ...)
 run without asking. All others ask, showing the diff, the command or the
 arguments. "Always" (\fBa\fR) allows a pattern for the rest of the
 session: \fBedit\fR, \fBwrite\fR, or for bash the command's words, like
 \fBbash:git commit *\fR. Patterns in \fBallowed_tools\fR apply always.
-Yolo mode (C\-x y, \fB\-\-yolo\fR, \fBY\fR in a dialog) allows everything.
+Yolo mode (C\-x y, \fB\-\-yolo\fR, \fBY\fR in a dialog) allows everything
+inside the project; access to other directories still asks (see
+\fBTRUST AND ACCESS\fR).
 In print mode without \fB\-\-yolo\fR, tools that change something are
 refused.
 .SH CHANGED FILES
@@ -581,6 +690,10 @@ subagents.
 .B todos, question
 the task list in the side pane; ask you a question.
 .TP
+.B request_access
+ask you to open a directory outside the project, to read or to read and
+change; always asks, also in yolo mode.
+.TP
 .B vote, steer
 the judge's tools.
 .TP
@@ -617,14 +730,25 @@ the project's configuration.
 .I ~/.config/nuclear-agent/AGENTS.md
 instructions for every project.
 .TP
+.I ~/.config/nuclear-agent/trusted
+the trusted directories, one per line.
+.TP
 .I ~/.local/share/nuclear-agent/sessions/
 saved sessions.
 .TP
 .I ~/.local/share/nuclear-agent/work/
 the private project copies of ensemble workers.
 .TP
+.I ~/.local/share/nuclear-agent/outputs/PID/
+command output too long for the context (readable to the models of that
+run only).
+.TP
 .I ~/.local/state/nuclear-agent/nuclear-agent.log
 the log.
+.SH SIGNALS
+SIGTERM, or a closed terminal (SIGHUP, a dropped SSH connection), ends
+nuclear-agent cleanly, also while a dialog is open; changes in an open
+settings dialog are then not saved.
 .SH ENVIRONMENT
 .TP
 .B OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL

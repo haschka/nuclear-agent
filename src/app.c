@@ -10,6 +10,7 @@
  * Rendered messages are cached per message (UI thread only). */
 #define _GNU_SOURCE
 #define NCURSES_WIDECHAR 1
+#include "access.h"
 #include "agent.h"
 #include "app.h"
 #include "llm.h"
@@ -594,7 +595,11 @@ static void draw_topbar(void)
         put_pill(0, rx, pw, ps, pill);
         rx -= 1;
     }
-    if (A.yolo && rx - 6 > x + 2) {
+    if (CF.unconfined && rx - 12 > x + 2) {
+        /* meta-yolo: no confinement, nothing asks */
+        rx -= 12;
+        put_pill(0, rx, 12, C_PILL_BAD, "UNCONFINED");
+    } else if (A.yolo && rx - 6 > x + 2) {
         rx -= 6;
         put_pill(0, rx, 6, C_PILL_BAD, "YOLO");
     }
@@ -1068,7 +1073,7 @@ static void draw_help(void)
         "C-t / C-o", "fold all thinking / all tool output",
         "C-x i", "attach an image (also: paste or drop a path)",
         "C-x m / C-x e", "switch mode / endpoint",
-        "F3  /settings", "settings: endpoints, teams, team mode, MCP servers",
+        "F3  /settings", "settings: endpoints, general, teams, MCP and language servers",
         "C-x o  M-1..M-9", "view the next / the n-th agent",
         "C-x y", "yolo mode on / off",
         "C-x t", "tools: switch tools on and off (the filter)",
@@ -1255,6 +1260,7 @@ static char *mb_read(const char *prompt, const char *initial, completer_fn comp)
             continue;
         }
         switch (k) {
+        case KQUIT:
         case CTRL('g'):
         case 27: done = 1; break;
         case '\r':
@@ -1423,7 +1429,11 @@ static int menu_ex(const char *title, char **items, int n, int *selp, int *toggl
         draw();
         int w = 0;
         for (int i = 0; i < n; i++) w = NA_MAX(w, u8_width(items[i]));
-        w = NA_MIN(NA_MAX(w + (toggles ? 10 : 6), 40), COLS - 4);
+        w += toggles ? 10 : 6;
+        /* wide enough for the title and the footer too (still within the screen) */
+        if (title) w = NA_MAX(w, u8_width(title) + 6);
+        if (footer) w = NA_MAX(w, u8_width(footer) + 6);
+        w = NA_MIN(NA_MAX(w, 40), COLS - 4);
         int h = NA_MIN(n + 4, LINES - 4);
         int y = (LINES - h) / 2, x = (COLS - w) / 2, rows = h - 4;
         if (sel < top) top = sel;
@@ -1453,6 +1463,7 @@ static int menu_ex(const char *title, char **items, int n, int *selp, int *toggl
             wake_drain();
             continue;
         }
+        if (k == KQUIT) MRET(-1);
         switch (k) {
         case KEY_UP:
         case CTRL('p'): if (sel > 0) sel--; break;
@@ -1632,7 +1643,7 @@ static void cmd_mode(int m)
 }
 
 /* ======================================================================
- * settings: endpoints and teams
+ * settings: endpoints, general settings and teams
  * ====================================================================== */
 
 enum { FT_STR, FT_SECRET, FT_INT, FT_DBL, FT_BOOL, FT_TRI, FT_CHOICE, FT_ACTION };
@@ -1678,7 +1689,7 @@ static int field_edit(field_t *f)
     case FT_STR:
     case FT_SECRET: {
         char *cur = *(char **)f->ptr;
-        char *pr = xasprintf("%s: ", f->label);
+        char *pr = xasprintf("%s%s%s: ", f->label, f->hint ? " " : "", f->hint ? f->hint : "");
         char *v = mb_read(pr, f->type == FT_SECRET ? "" : cur, NULL);
         free(pr);
         if (!v) return 0;
@@ -1823,6 +1834,8 @@ static int edit_endpoint(endpoint_t *e, int is_new)
         {"Top p", FT_DBL, &t.top_p, NULL, "(empty: server default)"},
         {"Top k", FT_INT, &t.top_k, NULL, "(-1: server default)"},
         {"Min p", FT_DBL, &t.min_p, NULL, "(empty: server default)"},
+        {"Presence penalty", FT_DBL, &t.presence_penalty, NULL, "(empty: server default)"},
+        {"Repeat penalty", FT_DBL, &t.repeat_penalty, NULL, "(empty: server default)"},
         {"Thinking", FT_TRI, &t.thinking, NULL, NULL},
         {"Reasoning effort", FT_STR, &t.reasoning_effort, NULL, "(low, medium, high)"},
         {"Images", FT_BOOL, &t.vision, NULL, NULL},
@@ -2001,6 +2014,8 @@ static int edit_ensemble(void)
         {"Test command", FT_STR, &CF.ensemble.test_command, NULL, "(run in every candidate)"},
         {"Check timeout (s)", FT_INT, &CF.ensemble.check_timeout, NULL, NULL},
         {"Live: look every N calls", FT_INT, &CF.ensemble.live_every, NULL, NULL},
+        {"Live: looks at most", FT_INT, &CF.ensemble.live_max_visits, NULL, "(0: no limit)"},
+        {"Workers if none listed", FT_INT, &CF.ensemble.n, NULL, "(0: by the endpoints' slots)"},
         {"Done", FT_ACTION, NULL, NULL, NULL},
     };
     form_sel = 0;
@@ -2020,6 +2035,8 @@ static int edit_ensemble(void)
     if (CF.ensemble.rounds < 0) CF.ensemble.rounds = 0;
     if (CF.ensemble.live_every < 1) CF.ensemble.live_every = 1;
     if (CF.ensemble.check_timeout < 10) CF.ensemble.check_timeout = 10;
+    if (CF.ensemble.live_max_visits < 0) CF.ensemble.live_max_visits = 0;
+    if (CF.ensemble.n < 0) CF.ensemble.n = 0;
     free(names);
     free(map);
     return dirty;
@@ -2325,6 +2342,316 @@ static char *mcp_row(int i)
     return r;
 }
 
+/* ---- language servers ------------------------------------------------- */
+
+/* an entry that only switches off the built-in server of its name */
+static int lsp_switch_off(const lsp_conf_t *l) { return l->disabled && !l->filetypes.n; }
+
+/* the configured entry of that name (not deleted), -1 */
+static int lsp_conf_index(const char *name)
+{
+    for (int i = 0; i < CF.nlsps; i++)
+        if (!CF.lsps[i].removed && !strcmp(CF.lsps[i].name, name)) return i;
+    return -1;
+}
+
+/* the state of a server for a settings row; *g gets its glyph, *ok > 0
+ * running, < 0 a problem */
+static char *lsp_state_text(const char *name, const char *command, int enabled, int builtin, int *ok)
+{
+    *ok = 0;
+    if (!enabled) return xstrdup(builtin ? "built-in, switched off" : "switched off");
+    if (builtin && !CF.lsp_auto) return xstrdup("built-in, off (General: Built-in language servers)");
+    if (str_empty(command) || !have_prog(command)) {
+        *ok = builtin ? 0 : -1; /* a built-in one not installed is no problem */
+        return xasprintf("not installed: %s is not in PATH", str_empty(command) ? "?" : command);
+    }
+    if (!lsp_defined(name)) return xstrdup("not used: another server handles its files");
+    int n = 0;
+    char *err = NULL;
+    int st = lsp_status(name, &n, &err);
+    char *r;
+    if (st == 2) {
+        *ok = 1;
+        r = n > 1 ? xasprintf("running for %d projects", n) : xstrdup("running");
+    } else if (st == 1) r = xstrdup("starting");
+    else if (st == 3) {
+        *ok = -1;
+        r = xasprintf("failed: %s", err ? err : "?");
+    } else r = xstrdup("ready: starts when a tool needs it");
+    free(err);
+    return r;
+}
+
+/* a settings row: a configured server (i >= 0) or a built-in one (p) */
+static char *lsp_row(int i, int p)
+{
+    const char *name, *command, *ft;
+    char *fts = NULL;
+    int enabled, builtin = i < 0;
+    if (builtin) {
+        name = lsp_preset_name(p);
+        command = lsp_preset_command(p);
+        ft = lsp_preset_filetypes(p);
+        int j = lsp_conf_index(name);
+        enabled = j < 0 || !CF.lsps[j].disabled;
+    } else {
+        lsp_conf_t *l = &CF.lsps[i];
+        name = l->name;
+        command = l->command;
+        ft = fts = words_join(&l->filetypes);
+        enabled = !l->disabled;
+    }
+    int ok;
+    char *what = lsp_state_text(name, command, enabled, builtin, &ok);
+    const char *g = ok > 0 ? G.dot : ok < 0 ? G.cross : G.ring;
+    /* the file types cut with an ellipsis */
+    char ftc[32];
+    if (strlen(ft) > 16) snprintf(ftc, sizeof(ftc), "%.13s...", ft);
+    else snprintf(ftc, sizeof(ftc), "%s", ft);
+    char *r = xasprintf("%s LSP %-26.26s %-16s %s", g, name, ftc, what);
+    free(what);
+    free(fts);
+    return r;
+}
+
+/* the language server form on CF.lsps[i]; with preset >= 0 and nothing
+ * configured yet, the fields start from that built-in server. Applied on
+ * "Done" (the servers then restart). 1 if it changed */
+static int edit_lsp(int i, int preset, int is_new)
+{
+    lsp_conf_t *l = &CF.lsps[i];
+    int from_preset = preset >= 0 && !l->filetypes.n;
+    char *name = xstrdup(l->name ? l->name : "");
+    char *command = NULL;
+    strlist pa, pe, pm;
+    sl_init(&pa);
+    sl_init(&pe);
+    sl_init(&pm);
+    if (from_preset) lsp_preset(preset, &command, &pa, &pe, &pm);
+    else command = l->command ? xstrdup(l->command) : NULL;
+    char *args = words_join(from_preset ? &pa : &l->args);
+    char *ftypes = words_join(from_preset ? &pe : &l->filetypes);
+    char *markers = words_join(from_preset ? &pm : &l->root_markers);
+    sl_free(&pa);
+    sl_free(&pe);
+    sl_free(&pm);
+    char *init = l->init_options ? xstrdup(json_object_to_json_string_ext(l->init_options, JSON_C_TO_STRING_PLAIN |
+                                                                                            JSON_C_TO_STRING_NOSLASHESCAPE))
+                                 : NULL;
+    int enabled = !l->disabled;
+    field_t f[] = {
+        {"Name", FT_STR, &name, NULL, "(a built-in server's name replaces it)"},
+        {"Command", FT_STR, &command, NULL, "(the program, e.g. clangd, or its full path)"},
+        {"Arguments", FT_STR, &args, NULL, "(as in the shell, e.g. --stdio)"},
+        {"File types", FT_STR, &ftypes, NULL, "(the extensions it handles, e.g. c h cpp)"},
+        {"Root markers", FT_STR, &markers, NULL, "(files that mark a project's root; empty: .git)"},
+        {"Init options", FT_STR, &init, NULL, "(a JSON object sent at the start; empty: none)"},
+        {"Enabled", FT_BOOL, &enabled, NULL, NULL},
+        {"Done", FT_ACTION, NULL, NULL, NULL},
+    };
+    int dirty = is_new || from_preset, ok = 0;
+    json_object *opts = NULL;
+    form_sel = 0;
+    for (;;) {
+        /* the title says at once whether the command can be found */
+        const char *found = str_empty(command) ? "no command yet"
+                            : have_prog(command) ? "the command is installed"
+                                                 : "the command is NOT in PATH: install it or give its full path";
+        char *title = from_preset ? xasprintf("Built-in %s (Done makes it your own): %s", l->name, found)
+                      : is_new    ? xasprintf("New language server: %s", found)
+                                  : xasprintf("Language server %s: %s", l->name, found);
+        int k = form(title, f, (int)ARRAY_LEN(f), &dirty);
+        free(title);
+        if (k < 0) break;
+        if (str_empty(name) || strpbrk(name, " \t/")) {
+            message(1, "A language server needs a name without spaces or slashes");
+            continue;
+        }
+        int j = lsp_conf_index(name);
+        if (j >= 0 && j != i) {
+            message(1, "There is already a language server named %s", name);
+            continue;
+        }
+        if (str_empty(command)) {
+            message(1, "A language server needs a command");
+            continue;
+        }
+        if (strpbrk(command, " \t") && !have_prog(command)) {
+            /* "server --stdio" typed as the command: the words after the
+             * program go to the arguments */
+            strlist w;
+            words_split(command, &w);
+            if (w.n > 1) {
+                strbuf b;
+                sb_init(&b);
+                char *rest = words_join(&(strlist){.v = w.v + 1, .n = w.n - 1});
+                sb_printf(&b, "%s%s%s", rest, str_empty(args) ? "" : " ", str_empty(args) ? "" : args);
+                free(rest);
+                free(command); /* the form's own copies */
+                free(args);
+                command = xstrdup(w.v[0]);
+                args = sb_steal(&b);
+                message(0, "The words after %s were moved to the arguments: check them and choose Done", command);
+                sl_free(&w);
+                continue;
+            }
+            sl_free(&w);
+        }
+        strlist ft;
+        words_split(ftypes, &ft);
+        size_t nft = ft.n;
+        sl_free(&ft);
+        if (!nft) {
+            message(1, "Give the file types it handles (extensions such as c h cpp)");
+            continue;
+        }
+        if (opts) json_object_put(opts);
+        opts = NULL;
+        if (!str_empty(init)) {
+            char *perr = NULL;
+            opts = jparse(init, &perr);
+            if (!opts || !json_object_is_type(opts, json_type_object)) {
+                message(1, "Init options: not a JSON object (%s)", perr ? perr : "e.g. {\"key\": 1}");
+                free(perr);
+                if (opts) json_object_put(opts);
+                opts = NULL;
+                continue;
+            }
+        }
+        ok = 1;
+        break;
+    }
+    if (ok && dirty) {
+        strlist la, le, lm;
+        words_split(args, &la);
+        words_split(ftypes, &le);
+        words_split(markers, &lm);
+        for (size_t k = 0; k < le.n; k++)
+            if (le.v[k][0] == '.') memmove(le.v[k], le.v[k] + 1, strlen(le.v[k])); /* ".c" is "c" */
+        /* the old strings and options may still be read: kept */
+        app_lock();
+        l->name = xstrdup(name);
+        l->command = xstrdup(command);
+        l->args = la;
+        l->filetypes = le;
+        l->root_markers = lm;
+        l->init_options = opts;
+        opts = NULL;
+        l->disabled = !enabled;
+        l->removed = 0;
+        app_unlock();
+        lsp_reconfigure();
+        if (!have_prog(command))
+            message(1, "Language server %s saved, but %s is not in PATH yet", name, command);
+        else
+            message(0, enabled ? "Language server %s: starts when a tool needs it" : "Language server %s: switched off",
+                    name);
+    }
+    if (opts) json_object_put(opts);
+    free(name);
+    free(command);
+    free(args);
+    free(ftypes);
+    free(markers);
+    free(init);
+    return ok && dirty;
+}
+
+/* "+ Add a language server": a custom one, or one that starts from a
+ * built-in server. 1 if one was added */
+static int add_lsp(void)
+{
+    int np = lsp_preset_count();
+    char **items = xcalloc((size_t)np + 1, sizeof(char *));
+    int *map = xcalloc((size_t)np + 1, sizeof(int));
+    int n = 0;
+    items[n] = xstrdup("Your own server ...");
+    map[n++] = -1;
+    for (int p = 0; p < np; p++) {
+        int j = lsp_conf_index(lsp_preset_name(p));
+        if (j >= 0 && !lsp_switch_off(&CF.lsps[j])) continue; /* already your own */
+        items[n] = xasprintf("Based on %-26s %-14.14s %s", lsp_preset_name(p), lsp_preset_filetypes(p),
+                             have_prog(lsp_preset_command(p)) ? "installed" : "not installed");
+        map[n++] = p;
+    }
+    int k = menu("Add a language server", items, n, 0, NULL, NULL);
+    int p = k >= 0 ? map[k] : -2;
+    for (int i = 0; i < n; i++) free(items[i]);
+    free(items);
+    free(map);
+    if (p == -2) return 0;
+    int i;
+    if (p >= 0) {
+        /* a built-in server's switch-off entry becomes the full one */
+        i = lsp_conf_index(lsp_preset_name(p));
+        if (i < 0) {
+            lsp_conf_t *l = conf_lsp_new(lsp_preset_name(p));
+            if (!l) {
+                message(1, "All %d language server slots are used", LSP_MAX);
+                return 0;
+            }
+            i = (int)(l - CF.lsps);
+        }
+        return edit_lsp(i, p, i >= 0 && CF.lsps[i].removed);
+    }
+    char *nm = mb_read("Name of the new language server: ", "", NULL);
+    if (nm) str_trim(nm);
+    int r = 0;
+    if (nm && *nm) {
+        lsp_conf_t *l = conf_lsp_new(nm);
+        if (!l) message(1, "There is already a language server named %s (or all %d slots are used)", nm, LSP_MAX);
+        else r = edit_lsp((int)(l - CF.lsps), lsp_preset_find(nm), 1);
+    }
+    free(nm);
+    return r;
+}
+
+/* switch a server on or off: a configured one (i >= 0) or a built-in
+ * one (p); 1 if it changed */
+static int toggle_lsp(int i, int p)
+{
+    const char *name;
+    int now_on;
+    if (i < 0) {
+        name = lsp_preset_name(p);
+        int j = lsp_conf_index(name);
+        if (j >= 0) {
+            /* a switch-off entry: gone, the built-in server is back */
+            app_lock();
+            CF.lsps[j].removed = 1;
+            app_unlock();
+            now_on = 1;
+        } else {
+            lsp_conf_t *l = conf_lsp_new(name);
+            if (!l) {
+                message(1, "All %d language server slots are used", LSP_MAX);
+                return 0;
+            }
+            app_lock();
+            l->command = xstrdup(name);
+            l->disabled = 1;
+            l->removed = 0;
+            app_unlock();
+            now_on = 0;
+        }
+    } else {
+        lsp_conf_t *l = &CF.lsps[i];
+        name = l->name;
+        app_lock();
+        l->disabled = !l->disabled;
+        app_unlock();
+        now_on = !l->disabled;
+    }
+    lsp_reconfigure();
+    if (now_on && i < 0 && !CF.lsp_auto)
+        message(1, "%s is on, but built-in servers are off: switch them on in General", name);
+    else
+        message(0, now_on ? "Language server %s: on, starts when a tool needs it" : "Language server %s: switched off",
+                name);
+    return 1;
+}
+
 /* what an endpoint does now */
 static char *ep_roles(const endpoint_t *e)
 {
@@ -2341,14 +2668,190 @@ static char *ep_roles(const endpoint_t *e)
     return sb_steal(&b);
 }
 
+/* ---- general settings ---------------------------------------------------- */
+
+static const char *const search_providers[] = {"auto", "searxng", "brave", "duckduckgo", NULL};
+static const char *const themes[] = {"default", "terminal", NULL};
+
+static int choice_index(const char *const *opts, const char *v)
+{
+    for (int i = 0; opts[i]; i++)
+        if (v && str_ieq(opts[i], v)) return i;
+    return 0;
+}
+
+/* a string field: changed (by content) */
+static int str_changed(const char *a, const char *b) { return strcmp(a ? a : "", b ? b : ""); }
+
+/* a list field edited as one line of words: applied if it changed */
+static void list_apply(strlist *l, char *line, char *before, const char *key)
+{
+    if (!str_changed(line, before)) return;
+    strlist n;
+    words_split(line, &n);
+    app_lock();
+    *l = n; /* the old list may be read elsewhere: kept */
+    app_unlock();
+    conf_mark_changed(key);
+}
+
+/* everything that is not an endpoint, a team or an MCP server; the keys
+ * changed are marked for saving. 1 if something changed */
+static int edit_general(void)
+{
+    int mode = CF.mode, max_steps = CF.max_steps, tool_out = CF.tool_output_max;
+    double compact = CF.compact_at;
+    int yolo = A.yolo, lsp_auto = CF.lsp_auto, skills = CF.skills.enabled, unconf = CF.unconfined;
+    int ascii = CF.ascii, mouse = CF.mouse;
+    int prov = choice_index(search_providers, CF.search.provider), theme = choice_index(themes, CF.theme);
+    char *s_url = CF.search.url, *s_key = CF.search.api_key, *shell = CF.shell, *extra = CF.system_extra;
+    char *allowed = words_join(&CF.allowed_tools), *disabled = words_join(&CF.disabled_tools);
+    char *ctx = words_join(&CF.context_files), *skp = words_join(&CF.skills.paths);
+    char *allowed0 = xstrdup(allowed), *disabled0 = xstrdup(disabled), *ctx0 = xstrdup(ctx), *skp0 = xstrdup(skp);
+    char *acr = words_join(&CF.access_read), *acw = words_join(&CF.access_write);
+    char *acr0 = xstrdup(acr), *acw0 = xstrdup(acw);
+    strlist tl;
+    trust_list(&tl);
+    char *trusted = words_join(&tl), *trusted0 = xstrdup(trusted);
+    sl_free(&tl);
+    static const char *modes[MODE__COUNT + 1];
+    for (int i = 0; i < MODE__COUNT; i++) modes[i] = mode_name(i);
+    field_t f[] = {
+        {"Start mode", FT_CHOICE, &mode, modes, NULL},
+        {"Model calls per turn", FT_INT, &max_steps, NULL, "(max_steps; 0: no limit)"},
+        {"Compact at", FT_DBL, &compact, NULL, "(share of the context, 0.85; 0: never)"},
+        {"Tool output max", FT_INT, &tool_out, NULL, "(characters to the model, at least 2000)"},
+        {"Yolo", FT_BOOL, &yolo, NULL, NULL},
+        {"Unconfined (meta-yolo)", FT_BOOL, &unconf, NULL, NULL},
+        {"Allowed tools", FT_STR, &allowed, NULL, "(run without asking: view 'bash:git status*' ...)"},
+        {"Disabled tools", FT_STR, &disabled, NULL, "(never offered: globs)"},
+        {"Readable outside project", FT_STR, &acr, NULL, "(directories the models may read besides the project and /tmp)"},
+        {"Writable outside project", FT_STR, &acw, NULL, "(directories the models may also change)"},
+        {"Trusted directories", FT_STR, &trusted, NULL, "(each with everything below it; saved at once, asked at the start)"},
+        {"Context files", FT_STR, &ctx, NULL, "(read into the prompt of new agents)"},
+        {"Built-in language servers", FT_BOOL, &lsp_auto, NULL, "(those found in PATH)"},
+        {"Skills", FT_BOOL, &skills, NULL, NULL},
+        {"Skill paths", FT_STR, &skp, NULL, "(more directories with <skill>/SKILL.md)"},
+        {"Web search", FT_CHOICE, &prov, search_providers, NULL},
+        {"SearXNG URL", FT_STR, &s_url, NULL, NULL},
+        {"Brave API key", FT_SECRET, &s_key, NULL, "(typed: saved in the config; -: remove)"},
+        {"Shell", FT_STR, &shell, NULL, "(for the bash tool)"},
+        {"Extra system prompt", FT_STR, &extra, NULL, "(new agents)"},
+        {"Theme", FT_CHOICE, &theme, themes, NULL},
+        {"ASCII glyphs", FT_BOOL, &ascii, NULL, NULL},
+        {"Mouse", FT_BOOL, &mouse, NULL, NULL},
+        {"Done", FT_ACTION, NULL, NULL, NULL},
+    };
+    int dirty = 0;
+    form_sel = 0;
+    form("General (theme, ASCII, mouse, skills: after a restart)", f, (int)ARRAY_LEN(f), &dirty);
+    if (dirty) {
+        if (max_steps < 0) max_steps = 0;
+        if (compact == NA_UNSET || compact < 0) compact = 0;
+        if (compact > 1) compact = 1;
+        if (tool_out < 2000) tool_out = 2000;
+        app_lock();
+#define SETI(dst, v, key)                                                                                  \
+    if ((dst) != (v)) {                                                                                    \
+        (dst) = (v);                                                                                       \
+        conf_mark_changed(key);                                                                            \
+    }
+        SETI(CF.mode, mode, "mode");
+        SETI(CF.max_steps, max_steps, "max_steps");
+        SETI(CF.tool_output_max, tool_out, "tool_output_max");
+        SETI(CF.lsp_auto, lsp_auto, "lsp_auto");
+        SETI(CF.skills.enabled, skills, "skills.enabled");
+        SETI(CF.ascii, ascii, "ui.ascii");
+        SETI(CF.mouse, mouse, "ui.mouse");
+#undef SETI
+        if (CF.compact_at != compact) {
+            CF.compact_at = compact;
+            conf_mark_changed("compact_at");
+        }
+        if (yolo != A.yolo) {
+            A.yolo = CF.yolo = yolo;
+            conf_mark_changed("permissions.yolo");
+        }
+        if (unconf != CF.unconfined) {
+            int ok = 1;
+            if (unconf) {
+                /* drawn without the lock: the question waits for a key */
+                app_unlock();
+                char *yn[] = {"Keep the models confined", "Unconfined: this machine is a sandbox"};
+                ok = menu("Unconfined lets the models read and change ALL your files and nothing asks, "
+                          "not even for directories. Only for a sandboxed VM.",
+                          yn, 2, 0, NULL, NULL) == 1;
+                app_lock();
+            }
+            if (ok) {
+                CF.unconfined = unconf;
+                if (unconf) A.yolo = CF.yolo = 1;
+                conf_mark_changed("unconfined");
+            }
+        }
+        /* the old strings may be read elsewhere: kept */
+#define SETS(dst, v, key)                                                                                  \
+    if (str_changed((dst), (v))) {                                                                         \
+        (dst) = (v) && *(v) ? xstrdup(v) : NULL;                                                           \
+        conf_mark_changed(key);                                                                            \
+    }
+        SETS(CF.search.provider, search_providers[prov], "web_search.provider");
+        SETS(CF.search.url, s_url, "web_search.url");
+        SETS(CF.search.api_key, s_key, "web_search.api_key");
+        SETS(CF.shell, shell, "shell");
+        SETS(CF.system_extra, extra, "system_prompt_extra");
+        SETS(CF.theme, themes[theme], "ui.theme");
+#undef SETS
+        app_unlock();
+        list_apply(&CF.allowed_tools, allowed, allowed0, "permissions.allowed_tools");
+        list_apply(&CF.disabled_tools, disabled, disabled0, "permissions.disabled_tools");
+        list_apply(&CF.context_files, ctx, ctx0, "context_files");
+        list_apply(&CF.skills.paths, skp, skp0, "skills.paths");
+        if (sl_has(&CF.changed, "lsp_auto")) lsp_reconfigure();
+        list_apply(&CF.access_read, acr, acr0, "access.read");
+        list_apply(&CF.access_write, acw, acw0, "access.write");
+        if (str_changed(trusted, trusted0)) {
+            strlist nt, real;
+            words_split(trusted, &nt);
+            sl_init(&real);
+            for (size_t i = 0; i < nt.n; i++) {
+                char *r = path_resolve(A.cwd, nt.v[i]);
+                if (!sl_has(&real, r)) sl_push(&real, r);
+                free(r);
+            }
+            if (trust_save(&real) == 0) message(0, "Trusted directories saved (%zu)", real.n);
+            else message(1, "Cannot save the trusted directories in %s", config_dir());
+            sl_free(&nt);
+            sl_free(&real);
+        }
+        dirty = CF.changed.n > 0;
+    }
+    free(allowed);
+    free(disabled);
+    free(ctx);
+    free(skp);
+    free(allowed0);
+    free(disabled0);
+    free(acr);
+    free(acw);
+    free(acr0);
+    free(acw0);
+    free(trusted);
+    free(trusted0);
+    free(ctx0);
+    free(skp0);
+    return dirty;
+}
+
 static void cmd_settings(void)
 {
     int sel = 0, dirty = 0;
     static const char *const origin[] = {"global", "project", "file", "new"};
     for (;;) {
         int n = 0;
-        int *map = xcalloc((size_t)(CF.neps + CF.nmcps) + 8, sizeof(int));
-        char **items = xcalloc((size_t)(CF.neps + CF.nmcps) + 8, sizeof(char *));
+        size_t cap = (size_t)(CF.neps + CF.nmcps + CF.nlsps + lsp_preset_count()) + 10;
+        int *map = xcalloc(cap, sizeof(int));
+        char **items = xcalloc(cap, sizeof(char *));
         for (int i = 0; i < CF.neps; i++) {
             endpoint_t *e = &CF.eps[i];
             if (e->removed) continue;
@@ -2363,6 +2866,13 @@ static void cmd_settings(void)
         int nep = n;
         items[n] = xstrdup("+ Add an endpoint");
         map[n++] = -1;
+        if (CF.max_steps > 0)
+            items[n] = xasprintf("  General: start in %s mode, at most %d model calls per turn%s", mode_name(CF.mode),
+                                 CF.max_steps, CF.unconfined ? ", UNCONFINED" : A.yolo ? ", yolo" : "");
+        else
+            items[n] = xasprintf("  General: start in %s mode, no limit on model calls per turn%s", mode_name(CF.mode),
+                                 CF.unconfined ? ", UNCONFINED" : A.yolo ? ", yolo" : "");
+        map[n++] = -6;
         items[n] = xasprintf("  Ensemble team: %zu workers, judge %s%s", CF.ensemble.workers.n,
                              CF.ensemble.judge ? CF.ensemble.judge : "default", CF.ensemble.live ? ", live" : "");
         map[n++] = -2;
@@ -2380,9 +2890,23 @@ static void cmd_settings(void)
         }
         items[n] = xstrdup("+ Add an MCP server");
         map[n++] = -5;
+        /* language servers: your own, then the built-in ones */
+        for (int i = 0; i < CF.nlsps; i++) {
+            if (CF.lsps[i].removed || lsp_switch_off(&CF.lsps[i])) continue;
+            items[n] = lsp_row(i, -1);
+            map[n++] = -200 - i;
+        }
+        for (int p = 0; p < lsp_preset_count(); p++) {
+            int j = lsp_conf_index(lsp_preset_name(p));
+            if (j >= 0 && !lsp_switch_off(&CF.lsps[j])) continue; /* replaced by your own */
+            items[n] = lsp_row(-1, p);
+            map[n++] = -300 - p;
+        }
+        items[n] = xstrdup("+ Add a language server");
+        map[n++] = -7;
         char *title = xasprintf("Settings%s", dirty ? " (changed)" : "");
         int k = menu_ex(title, items, n, &sel, NULL,
-                        "RET edit  a add  d delete  t test/reconnect  m main  s save  C-g close", "adtms");
+                        "RET edit  a add  d delete  e on/off  t test/restart  m main  s save  C-g close", "adetms");
         free(title);
         for (int i = 0; i < n; i++) free(items[i]);
         free(items);
@@ -2390,7 +2914,72 @@ static void cmd_settings(void)
         free(map);
         if (k == -1) break;
         endpoint_t *e = row >= 0 ? &CF.eps[row] : NULL;
-        int mi = row <= -100 ? -100 - row : -1; /* an MCP server's slot */
+        int mi = row <= -100 && row > -200 ? -100 - row : -1; /* an MCP server's slot */
+        int li = row <= -200 && row > -300 ? -200 - row : -1; /* a language server's slot */
+        int lp = row <= -300 ? -300 - row : -1;               /* a built-in language server */
+        if ((li >= 0 || lp >= 0 || row == -7) && k != 1000 + 's' && k != -1) {
+            if (k == 1000 + 'a' || (row == -7 && k >= 0 && k < 1000)) {
+                dirty |= add_lsp();
+            } else if (k >= 0 && k < 1000) {
+                if (li >= 0) {
+                    dirty |= edit_lsp(li, lsp_preset_find(CF.lsps[li].name), 0);
+                } else {
+                    /* a built-in one: edited as your own copy */
+                    int j = lsp_conf_index(lsp_preset_name(lp));
+                    int is_new = j < 0;
+                    if (j < 0) {
+                        lsp_conf_t *l = conf_lsp_new(lsp_preset_name(lp));
+                        j = l ? (int)(l - CF.lsps) : -1;
+                    }
+                    if (j < 0) message(1, "All %d language server slots are used", LSP_MAX);
+                    else dirty |= edit_lsp(j, lp, is_new);
+                }
+            } else if (k == 1000 + 'e') {
+                dirty |= toggle_lsp(li, lp);
+            } else if (k == 1000 + 't') {
+                const char *nm = li >= 0 ? CF.lsps[li].name : lsp_preset_name(lp);
+                int c = lsp_restart(nm);
+                message(0, c ? "%s stopped; it starts again when a tool needs it" : "%s is not running; it starts when a tool needs it", nm);
+            } else if (k == 1000 + 'd' && lp >= 0) {
+                int j = lsp_conf_index(lsp_preset_name(lp));
+                if (j >= 0) message(0, "%s is already switched off (e switches it on)", lsp_preset_name(lp));
+                else {
+                    dirty |= toggle_lsp(-1, lp);
+                    message(0, "Built-in servers are switched off rather than deleted: e switches %s on again",
+                            lsp_preset_name(lp));
+                }
+            } else if (k == 1000 + 'd' && li >= 0) {
+                lsp_conf_t *l = &CF.lsps[li];
+                int bp = lsp_preset_find(l->name);
+                char *q = xasprintf("Delete the language server %s?%s", l->name,
+                                    bp >= 0 ? " (the built-in one of that name is used again)" : "");
+                char *yn[] = {"Delete it", "Keep it"};
+                int c = menu(q, yn, 2, 1, NULL, NULL);
+                free(q);
+                if (c == 0) {
+                    app_lock();
+                    l->removed = 1;
+                    app_unlock();
+                    lsp_reconfigure();
+                    dirty = 1;
+                    message(0, "Language server %s deleted", l->name);
+                }
+            } else if (k == 1000 + 'm') {
+                message(1, "m chooses an endpoint for the main agent");
+            }
+            continue;
+        }
+        if (mi >= 0 && k == 1000 + 'e') {
+            mcp_conf_t *m = &CF.mcps[mi];
+            app_lock();
+            m->disabled = !m->disabled;
+            app_unlock();
+            if (m->disabled) mcp_server_stop(mi);
+            else mcp_server_start(mi);
+            dirty = 1;
+            message(0, m->disabled ? "MCP server %s: disabled" : "MCP server %s: connecting", m->name);
+            continue;
+        }
         if ((k == 1000 + 'a' && (mi >= 0 || row == -5)) || (k >= 0 && k < 1000 && row == -5)) {
             char *nm = mb_read("Name of the new MCP server: ", "", NULL);
             if (nm) str_trim(nm);
@@ -2447,6 +3036,7 @@ static void cmd_settings(void)
             else if (row == -2) dirty |= edit_ensemble();
             else if (row == -3) dirty |= edit_orchestra();
             else if (row == -4) dirty |= edit_team();
+            else if (row == -6) dirty |= edit_general();
         } else if (k == 1000 + 't' && e) {
             test_endpoint(e);
         } else if (k == 1000 + 'm' && e) {
@@ -2752,6 +3342,7 @@ static void view_job_output(int id)
                 message(0, "Stopped job_%d", id);
             }
             break;
+        case KQUIT:
         case 'q':
         case 27:
         case CTRL('g'):
@@ -2896,7 +3487,11 @@ static void run_command(const char *c)
         app_lock();
         A.yolo = !A.yolo;
         app_unlock();
-        message(A.yolo, A.yolo ? "YOLO: tools run without asking" : "Tools ask for permission again");
+        if (CF.unconfined && !A.yolo)
+            message(1, "Tools ask for permission again; still UNCONFINED (F3, General, to confine the models)");
+        else
+            message(A.yolo, A.yolo ? "YOLO: tools run without asking (directories outside the project still ask)"
+                                   : "Tools ask for permission again");
     } else if (!strcmp(c, "tools")) cmd_tools();
     else if (!strcmp(c, "attach-image") || !strcmp(c, "image")) cmd_attach();
     else if (!strcmp(c, "compact")) {
@@ -3991,6 +4586,7 @@ static void on_term(int sig)
 {
     (void)sig;
     got_term = 1;
+    ui_request_quit(); /* open dialogs close too */
 }
 
 int app_run(void)
@@ -4010,7 +4606,7 @@ int app_run(void)
     probe_all();
     long long last_draw = 0;
     int was_busy = 0;
-    while (!S.quit && !got_term) {
+    while (!S.quit && !got_term && !ui_quitting()) {
         long long t = now_ms();
         /* animations need about 12 frames a second while something runs */
         int animate = A.busy || A.perms;
@@ -4022,6 +4618,7 @@ int app_run(void)
             }
         }
         int k = ui_getkey(animate ? 80 : 1000);
+        if (k == KQUIT) break;
         if (k < 0) {
             wake_drain();
             S.dirty = 1;
@@ -4031,7 +4628,7 @@ int app_run(void)
             /* take all pending keys before drawing again (a paste) */
             for (int n = 0; n < 64 && !S.quit; n++) {
                 int k2 = ui_getkey(0);
-                if (k2 < 0) break;
+                if (k2 < 0 || k2 == KQUIT) break;
                 on_key(k2);
             }
         }
