@@ -189,8 +189,8 @@ int tool_allowed_for(agent_t *a, tool_t *t)
     return 1;
 }
 
-/* the agent tool as the orchestrator sees it: with the endpoints */
-static json_object *orchestra_agent_tool(void)
+/* the agent tool as the orchestrator (master) sees it: with the endpoints */
+static json_object *orchestra_agent_tool(const agent_t *master)
 {
     strbuf d;
     sb_init(&d);
@@ -204,6 +204,8 @@ static json_object *orchestra_agent_tool(void)
                "the subagent must change files or run commands. A subagent that changes files "
                "should get them in files: it may then change only those, and no other agent may "
                "change them while it runs, so parallel subagents cannot overwrite each other.\n\n"
+               "Leave endpoint out to use the one with the most free slots; a task given to an endpoint "
+               "without a free slot moves to one that has one.\n\n"
                "Endpoints:\n");
     json_object *en = json_object_new_array();
     int any = 0;
@@ -212,9 +214,13 @@ static json_object *orchestra_agent_tool(void)
         if (e->removed) continue;
         if (CF.orchestra.workers.n && !sl_has(&CF.orchestra.workers, e->name)) continue;
         int sl = e->parallel > 0 ? e->parallel : 1;
-        sb_printf(&d, "- %s: %s (context %d tokens, %d slot%s%s)\n", e->name,
+        int own = master && e == master->ep;
+        sb_printf(&d, "- %s: %s (context %d tokens, %d slot%s%s%s)\n", e->name,
                   e->description ? e->description : ep_model(e), ep_context(e), sl, sl == 1 ? "" : "s",
-                  e->vision ? ", sees images" : "");
+                  e->vision ? ", sees images" : "",
+                  own ? (sl > 1 ? "; you, the lead, run on it and use one of its slots"
+                                : "; you, the lead, run on it: no slot for subagents")
+                      : "");
         json_object_array_add(en, json_object_new_string(e->name));
         any = 1;
     }
@@ -233,12 +239,12 @@ static json_object *orchestra_agent_tool(void)
         "\"readonly\":{\"type\":\"boolean\",\"description\":\"Only reading and research tools (default true)\"},"
         "\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"With readonly=false: "
         "the files (paths or globs like src/net/**) the subagent may change; reserved for it while it runs\"}"
-        "},\"required\":[\"prompt\",\"endpoint\"]}",
+        "},\"required\":[\"prompt\"]}",
         NULL);
     json_object *ep = json_object_new_object();
     json_object_object_add(ep, "type", json_object_new_string("string"));
     json_object_object_add(ep, "enum", en);
-    json_object_object_add(ep, "description", json_object_new_string("The endpoint (model) to run it on"));
+    json_object_object_add(ep, "description", json_object_new_string("The endpoint (model) to run it on; default: the one with the most free slots"));
     json_object_object_add(jget(params, "properties"), "endpoint", ep);
     json_object *fn = json_object_new_object();
     json_object_object_add(fn, "name", json_object_new_string("agent"));
@@ -263,7 +269,7 @@ json_object *tools_for_agent(agent_t *a)
         tool_t *t = copy[i];
         if (!tool_allowed_for(a, t)) continue;
         if (!strcmp(t->name, "agent") && A.mode == MODE_ORCHESTRA && a->kind == AK_MAIN) {
-            json_object_array_add(arr, orchestra_agent_tool());
+            json_object_array_add(arr, orchestra_agent_tool(a));
             continue;
         }
         json_object *fn = json_object_new_object();
@@ -1114,6 +1120,7 @@ void tools_init(void)
 {
     tools_fs_register();
     tools_sh_register();
+    tools_display_register();
     tools_web_register();
     tools_agent_register();
     access_register_tools();

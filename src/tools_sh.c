@@ -325,12 +325,32 @@ static char *agent_tmpdir(agent_t *a)
     return d;
 }
 
-/* argv: env VAR=... <shell> -c script; tmpenv ("TMPDIR=...") or NULL */
-static const char **shell_argv_env(const char *script, const char *tmpenv)
+/* argv: env VAR=... <shell> -c script; tmpenv ("TMPDIR=...") or NULL.
+ * The X display: the private test display while it runs (see the display
+ * tool); else confined commands get none, since the user's own cannot be
+ * reached from the sandbox. The strings it adds are kept in keep. */
+static const char **shell_argv_env(const char *script, const char *tmpenv, int confined, strlist *keep)
 {
-    const char **argv = xcalloc(ARRAY_LEN(env_add) + 6, sizeof(char *));
+    const char **argv = xcalloc(ARRAY_LEN(env_add) + 14, sizeof(char *));
     int k = 0;
     argv[k++] = "env";
+    char *disp = NULL, *xa = NULL;
+    if (display_env(&disp, &xa)) {
+        sl_push_own(keep, xasprintf("DISPLAY=%s", disp));
+        sl_push_own(keep, xasprintf("XAUTHORITY=%s", xa));
+        argv[k++] = "-u";
+        argv[k++] = "WAYLAND_DISPLAY";
+        argv[k++] = keep->v[keep->n - 2];
+        argv[k++] = keep->v[keep->n - 1];
+        free(disp);
+        free(xa);
+    } else if (confined) {
+        static const char *const unset[] = {"DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"};
+        for (size_t i = 0; i < ARRAY_LEN(unset); i++) {
+            argv[k++] = "-u";
+            argv[k++] = unset[i];
+        }
+    }
     for (int i = 0; env_add[i]; i++) argv[k++] = env_add[i];
     if (tmpenv) argv[k++] = tmpenv;
     argv[k++] = shell_name();
@@ -398,7 +418,9 @@ static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
                                        cmd, cwdfile)
                            : xstrdup(cmd);
     char *tmpenv = tmpenv_of(c);
-    const char **argv = shell_argv_env(script, tmpenv);
+    strlist keep;
+    sl_init(&keep);
+    const char **argv = shell_argv_env(script, tmpenv, sb != NULL, &keep);
     proc_result r;
     const char *cwd = c->cwd && dir_exists(c->cwd) ? c->cwd : NULL;
     agent_t *ag = c->agent;
@@ -408,6 +430,7 @@ static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
     sandbox_free(sb);
     if (ag && __sync_sub_and_fetch(&ag->bash_fg, 1) == 0) ag->bash_detach = 0;
     free(argv);
+    sl_free(&keep);
     free(script);
     if (rc == 0 && r.detached) {
         /* C-x &: it runs on as a job; the cwd file goes when it ends */
@@ -722,12 +745,15 @@ static int start_job(toolctx_t *c, const char *cmd, const sandbox_t *sb)
         return -1;
     }
     char *tmpenv = tmpenv_of(c); /* kept for the child's argv; small */
-    const char **argv = shell_argv_env(cmd, tmpenv);
+    strlist keep;
+    sl_init(&keep);
+    const char **argv = shell_argv_env(cmd, tmpenv, sb != NULL, &keep);
     pid_t pid = fork();
     if (pid < 0) {
         tool_err(c, "fork: %s", strerror(errno));
         close(ofd);
         free(argv);
+        sl_free(&keep);
         free(path);
         return -1;
     }
@@ -758,6 +784,7 @@ static int start_job(toolctx_t *c, const char *cmd, const sandbox_t *sb)
     setpgid(pid, pid);
     close(ofd);
     free(argv);
+    sl_free(&keep);
     job_add(id, c->agent, cmd, pid, -1, path, NULL, 0);
     tool_out(c, "Started job job_%d (pid %d). You are told when it exits, so there is no need to poll; "
                 "job_output with job_id=job_%d reads its output meanwhile.",

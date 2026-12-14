@@ -124,8 +124,11 @@ static agent_t *step_new(const char *role, endpoint_t *ep, int readonly, const c
                          int with_images)
 {
     char *name = xasprintf("team %s (%s)", role, ep->name);
+    /* the plan and the check go first at a busy endpoint: every lane
+     * needs them, and the lanes fill all slots from the start */
+    int prio = !strcmp(role, "plan") || !strcmp(role, "check") ? AF_PRIORITY : 0;
     agent_t *a = agent_new(AK_TEAM, name, ep,
-                           (readonly ? AF_READONLY : 0) | (copy ? AF_ISOLATED : 0) | AF_NO_ASK | AF_NO_AGENT, A.main,
+                           (readonly ? AF_READONLY : 0) | (copy ? AF_ISOLATED : 0) | AF_NO_ASK | AF_NO_AGENT | prio, A.main,
                            A.cwd);
     free(name);
     if (copy) {

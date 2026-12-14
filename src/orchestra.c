@@ -156,10 +156,53 @@ static char *claim_path_tree(agent_t *parent, const char *f)
     return best;
 }
 
+typedef struct sjob {
+    int id;
+    agent_t *a, *parent;
+    char *desc;
+    long long t0, t1;
+    int done, collected;
+    char *report;
+} sjob_t;
+
+static sjob_t **sjobs; /* under sub_mu; kept for the session */
+static int nsjobs, sjob_seq;
+
+/* the free slots of ep for parent's next background subagent (sub_mu
+ * held): its slots less the running subagents on it, less one for the
+ * parent's own requests on its endpoint */
+static int ep_free_for(const agent_t *parent, const endpoint_t *ep)
+{
+    int used = 0;
+    for (int i = 0; i < nsjobs; i++)
+        if (!sjobs[i]->done && sjobs[i]->a->ep == ep) used++;
+    if (ep == parent->ep) used++;
+    return (ep->parallel > 0 ? ep->parallel : 1) - used;
+}
+
+/* the orchestra worker endpoint with the most free slots for parent, NULL
+ * when none has one (sub_mu held). Ties go to the later endpoint: masters
+ * hand out a batch in the listed order, so a task moved off a full one
+ * takes the slot the batch reaches last, and the others keep theirs. */
+static endpoint_t *ep_freest_for(const agent_t *parent, int *free_out)
+{
+    endpoint_t *best = NULL;
+    int bf = 0;
+    for (int i = 0; i < CF.neps; i++) {
+        endpoint_t *e = &CF.eps[i];
+        if (e->removed) continue;
+        if (CF.orchestra.workers.n && !sl_has(&CF.orchestra.workers, e->name)) continue;
+        int fr = ep_free_for(parent, e);
+        if (fr > 0 && fr >= bf) best = e, bf = fr;
+    }
+    if (free_out) *free_out = bf;
+    return best;
+}
+
 /* a subagent, ready to run: its task pushed, its files claimed; NULL and
  * *err when the endpoint is unknown or a file is claimed by another */
 static agent_t *sub_create(agent_t *parent, const char *task, const char *endpoint_name, int readonly,
-                           json_object *files, const char *desc, char **err)
+                           json_object *files, const char *desc, char **err, char **note)
 {
     endpoint_t *ep = endpoint_name && *endpoint_name ? conf_endpoint(endpoint_name) : NULL;
     if (endpoint_name && *endpoint_name && !ep) {
@@ -170,6 +213,25 @@ static agent_t *sub_create(agent_t *parent, const char *task, const char *endpoi
         *err = xasprintf("unknown endpoint \"%s\" (known: %s)", endpoint_name, b.s);
         sb_free(&b);
         return NULL;
+    }
+    /* the orchestra master's background subagents: on an endpoint with a
+     * free slot. One named that is full (its own, which it uses itself, or
+     * one with running subagents) would make them queue behind each other
+     * while other endpoints idle: the freest takes the task instead. */
+    if (note && A.mode == MODE_ORCHESTRA && parent->kind == AK_MAIN) {
+        pthread_mutex_lock(&sub_mu);
+        if (!ep || ep_free_for(parent, ep) <= 0) {
+            endpoint_t *alt = ep_freest_for(parent, NULL);
+            if (alt && ep)
+                *note = xasprintf("%s has no free slot (%s), so it runs on %s, which had one.", ep->name,
+                                  ep == parent->ep ? "you, the lead, use it" : "its subagents use them all",
+                                  alt->name);
+            else if (ep)
+                *note = xasprintf("Every endpoint is busy, so it waits for a free slot on %s; better start "
+                                  "it after the next report of wait.", ep->name);
+            if (alt) ep = alt;
+        }
+        pthread_mutex_unlock(&sub_mu);
     }
     /* no endpoint named: the one with the most free slots (in the orchestra
      * among its workers), so that idle nodes get the work */
@@ -283,23 +345,12 @@ static char *sub_run(agent_t *a, char **err)
 char *orch_run_subagent(agent_t *parent, const char *task, const char *endpoint_name,
                         int readonly, json_object *files, char **err)
 {
-    agent_t *a = sub_create(parent, task, endpoint_name, readonly, files, NULL, err);
+    agent_t *a = sub_create(parent, task, endpoint_name, readonly, files, NULL, err, NULL);
     return a ? sub_run(a, err) : NULL;
 }
 
 /* ---- subagents in the background (the orchestra master) ---------------- */
 
-typedef struct sjob {
-    int id;
-    agent_t *a, *parent;
-    char *desc;
-    long long t0, t1;
-    int done, collected;
-    char *report;
-} sjob_t;
-
-static sjob_t **sjobs; /* under sub_mu; kept for the session */
-static int nsjobs, sjob_seq;
 
 static void *sjob_thread(void *p)
 {
@@ -354,11 +405,7 @@ static void sjob_status(agent_t *parent, strbuf *b)
         endpoint_t *ep = &CF.eps[e];
         if (ep->removed) continue;
         if (CF.orchestra.workers.n && !sl_has(&CF.orchestra.workers, ep->name)) continue;
-        int used = 0;
-        for (int i = 0; i < nsjobs; i++)
-            if (!sjobs[i]->done && sjobs[i]->a->ep == ep) used++;
-        if (ep == parent->ep) used++; /* the master's own requests */
-        int fr = (ep->parallel > 0 ? ep->parallel : 1) - used;
+        int fr = ep_free_for(parent, ep);
         if (fr > 0) {
             sb_printf(&idle, "%s%s: %d free", idle.len ? ", " : "", ep->name, fr);
             total += fr;
@@ -376,9 +423,11 @@ int orch_start_subagent(agent_t *parent, const char *task, const char *endpoint_
                         json_object *files, const char *desc, char **msg)
 {
     char *err = NULL;
-    agent_t *a = sub_create(parent, task, endpoint_name, readonly, files, desc, &err);
+    char *note = NULL;
+    agent_t *a = sub_create(parent, task, endpoint_name, readonly, files, desc, &err, &note);
     if (!a) {
         *msg = err;
+        free(note);
         return -1;
     }
     sjob_t *j = xcalloc(1, sizeof(*j));
@@ -413,6 +462,8 @@ int orch_start_subagent(agent_t *parent, const char *task, const char *endpoint_
     sb_init(&b);
     sb_printf(&b, "Started subagent #%d on %s. It works in the background; call wait to get its report "
                   "when it is done.\n", j->id, a->ep->name);
+    if (note) sb_printf(&b, "%s\n", note);
+    free(note);
     sjob_status(parent, &b);
     *msg = sb_steal(&b);
     return j->id;
@@ -1670,11 +1721,19 @@ static void *ensemble_thread(void *p)
          * at most 8 for the judge to compare; 3 on a single endpoint),
          * round-robin so that every endpoint gets one before any gets two */
         int live[EP_MAX], nl = 0, cap = 0;
+        /* a live judge works beside the workers: its endpoint keeps a slot
+         * for it when the others have room */
+        endpoint_t *lj = NULL;
+        if (E.live) {
+            lj = CF.ensemble.judge ? conf_endpoint(CF.ensemble.judge) : NULL;
+            if (!lj) lj = &CF.eps[CF.default_ep];
+        }
         for (int i = 0; i < CF.neps; i++)
             if (!CF.eps[i].removed) {
                 live[nl++] = i;
                 cap += NA_MIN(CF.eps[i].parallel > 0 ? CF.eps[i].parallel : 1, 2);
             }
+        if (lj && nl > 1 && !lj->removed) cap--;
         int n = CF.ensemble.n > 0 ? CF.ensemble.n : nl > 1 ? NA_MIN(cap, 8) : 3;
         if (!nl) live[nl++] = CF.default_ep;
         int *given = xcalloc((size_t)nl, sizeof(int));
@@ -1683,6 +1742,7 @@ static void *ensemble_thread(void *p)
             for (int j = 0; j < nl && k < n; j++) {
                 endpoint_t *e = &CF.eps[live[j]];
                 int lim = CF.ensemble.n > 0 || nl == 1 ? 1 << 20 : NA_MIN(e->parallel > 0 ? e->parallel : 1, 2);
+                if (e == lj && nl > 1 && CF.ensemble.n <= 0) lim--;
                 if (given[j] > r || given[j] >= lim) continue;
                 sl_push_own(&eps, xstrdup(e->name));
                 given[j]++;
@@ -1755,7 +1815,7 @@ static void *ensemble_thread(void *p)
     if (E.live) {
         /* the judge watches from the start; it keeps its conversation for the vote */
         j = agent_new(AK_JUDGE, "judge (live)", jep,
-                      AF_VOTE | AF_STEER | AF_NO_AGENT | AF_NO_ASK | (iso == ISO_COPY ? AF_READONLY : 0), main,
+                      AF_VOTE | AF_STEER | AF_NO_AGENT | AF_NO_ASK | AF_PRIORITY | (iso == ISO_COPY ? AF_READONLY : 0), main,
                       A.cwd);
         app_lock();
         E.judge = j;

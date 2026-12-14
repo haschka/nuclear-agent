@@ -39,6 +39,10 @@ pkg_postinst() {
 	optfeature "copying into the Wayland primary selection" gui-apps/wl-clipboard
 	optfeature "C and C++ language server" llvm-core/clang
 	optfeature "MCP servers started with npx" net-libs/nodejs
+	optfeature "a test display for GUI programs in a window (display tool)" "x11-base/xorg-server[xephyr]"
+	optfeature "a headless test display for GUI programs (display tool)" "x11-base/xorg-server[xvfb]"
+	optfeature "screenshots of the test display" "media-gfx/imagemagick[X]"
+	optfeature "driving GUI programs on the test display" x11-misc/xdotool
 	elog "Run 'nuclear-agent --init' to write an example configuration to"
 	elog "~/.config/nuclear-agent/config.json, see nuclear-agent(1)."
 }

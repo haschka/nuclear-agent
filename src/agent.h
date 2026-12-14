@@ -93,6 +93,9 @@ enum agent_kind { AK_MAIN = 0, AK_SUB, AK_WORKER, AK_JUDGE, AK_TEAM };
 #define AF_NO_ASK 8    /* no question tool (nobody would answer) */
 #define AF_ISOLATED 16 /* works in a private copy of the project (cwd) */
 #define AF_STEER 32    /* the live judge's steer tool */
+#define AF_PRIORITY 64 /* a coordinator (orchestra master, live judge, team plan
+                          and check): gets a busy endpoint's next free slot
+                          before the workers waiting for it */
 
 typedef struct todo {
     char *content, *status, *active_form; /* pending | in_progress | completed */

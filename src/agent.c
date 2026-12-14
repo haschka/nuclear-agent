@@ -834,10 +834,15 @@ static int ep_acquire(agent_t *a)
     endpoint_t *ep = a->ep;
     app_lock();
     int waited = 0;
+    int prio = (a->flags & AF_PRIORITY) || (a->kind == AK_MAIN && A.mode == MODE_ORCHESTRA);
     if (!ep_t0) ep_t0 = now_ms();
-    while (ep->busy >= ep->parallel && !a->cancel) {
+    /* a worker also waits while a coordinator queues for this endpoint:
+     * the workers' turns would otherwise hold up the one that plans and
+     * collects their results, and with it all of them */
+    while ((ep->busy >= ep->parallel || (!prio && ep->waiting_prio > 0)) && !a->cancel) {
         if (!waited) {
             ep->waiting++;
+            if (prio) ep->waiting_prio++;
             a->state = AS_WAITING;
             free(a->status);
             a->status = xasprintf("queued: %s is busy", ep->name);
@@ -853,7 +858,13 @@ static int ep_acquire(agent_t *a)
         }
         pthread_cond_timedwait(&ep_cv, &A.lock, &ts);
     }
-    if (waited) ep->waiting--;
+    if (waited) {
+        ep->waiting--;
+        if (prio) {
+            ep->waiting_prio--;
+            pthread_cond_broadcast(&ep_cv); /* the workers behind it may go on */
+        }
+    }
     int ok = !a->cancel;
     if (ok) ep_busy_add(ep, 1);
     app_unlock();

@@ -129,6 +129,13 @@ int claims_check(agent_t *a, const char *abs_path, char **why);
 /* end the background jobs of the bash tool (at exit) */
 void jobs_kill_all(void);
 
+/* the private test display (tools_display.c): while it runs, 1 and its
+ * DISPLAY and XAUTHORITY (malloc'd) for the shell commands */
+int display_env(char **display, char **xauth);
+/* close it (at exit) */
+void display_stop(void);
+void tools_display_register(void); /* display */
+
 /* background jobs, for the UI */
 typedef struct {
     int id, pid, running, code;

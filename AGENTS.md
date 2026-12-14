@@ -37,6 +37,7 @@ $(pkg-config --cflags ncursesw json-c libcurl) src/*.c -o na-asan $(pkg-config
 | `llm.c/h` | streaming chat completions, reasoning/think handling, text-form (Qwen) tool call recovery, endpoint probing |
 | `tools.c/h` | registry, aliases, filter, helpers (`tool_confirm`, `tool_path`, file tracking), agent/todos/question/vote tools |
 | `tools_fs.c` `tools_sh.c` `tools_web.c` | the built-in tools |
+| `tools_display.c` | the display tool: a nested X server (Xephyr) for GUI tests; the shell gets its DISPLAY |
 | `mcp.c/h`, `lsp.c/h` | MCP client (stdio, streamable HTTP, SSE), LSP client and lsp_* tools |
 | `conf.c/h` | configuration files |
 | `access.c/h` | trust at the start, the file tools' access check, grants, `request_access` |

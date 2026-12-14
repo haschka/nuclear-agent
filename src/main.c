@@ -278,6 +278,7 @@ int main(int argc, char **argv)
     sb_free(&prompt);
     session_save();
     jobs_kill_all();
+    display_stop();
     mcp_stop_all();
     lsp_stop_all();
     return rc;

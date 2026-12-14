@@ -43,6 +43,7 @@ typedef struct endpoint {
     /* runtime (under the app lock) */
     int busy;            /* requests running */
     int waiting;         /* requests queued for a slot */
+    int waiting_prio;    /* of them by coordinators (AF_PRIORITY): served first */
     long long busy_ms;   /* slot-milliseconds used, up to busy_t */
     long long busy_t;    /* when busy last changed (monotonic ms) */
     int detected_ctx;    /* from the server */

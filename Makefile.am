@@ -25,7 +25,7 @@ nuclear_agent_SOURCES = \
 	src/skills.c src/skills.h \
 	src/team.c \
 	src/tools.c src/tools.h \
-	src/tools_fs.c src/tools_sh.c src/tools_web.c \
+	src/tools_fs.c src/tools_sh.c src/tools_web.c src/tools_display.c \
 	src/ui.c src/ui.h \
 	src/sandbox.c src/sandbox.h \
 	src/util.c src/util.h
