@@ -579,6 +579,8 @@ char *orch_wait(agent_t *parent, int timeout_s)
         }
         if (ready || !running || parent->cancel) break;
         if (t_end && now_ms() >= t_end) break;
+        /* the user wrote: the master reads it now, its subagents go on */
+        if (agent_steer_pending(parent)) break;
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 500 * 1000000L;
@@ -602,7 +604,12 @@ char *orch_wait(agent_t *parent, int timeout_s)
         j->collected = 1;
     }
     pthread_mutex_unlock(&sub_mu);
-    if (!ready) sb_add(&b, parent->cancel ? "Cancelled.\n" : running ? "No subagent finished yet.\n" : "");
+    if (!ready)
+        sb_add(&b, parent->cancel ? "Cancelled.\n"
+                   : running && agent_steer_pending(parent)
+                       ? "Interrupted: the user sent you a message (it follows). The subagents keep working; "
+                         "call wait again when you have dealt with it.\n"
+                   : running ? "No subagent finished yet.\n" : "");
     sjob_status(parent, &b);
     if (ready)
         sb_add(&b, "\nProgress check: is each report complete and verified? Update the todos (done, "
@@ -2045,6 +2052,27 @@ void orch_cancel(void)
     pthread_mutex_lock(&sub_mu);
     pthread_cond_broadcast(&sub_cv);
     pthread_mutex_unlock(&sub_mu);
+}
+
+int orch_user_message(const char *text)
+{
+    if (A.mode == MODE_TEAM) return team_user_message(text);
+    if (A.mode != MODE_ENSEMBLE) return 0;
+    app_lock();
+    if (!E.text || !A.busy) {
+        app_unlock();
+        return 0;
+    }
+    /* the task: a judge that starts later reads it */
+    char *t = xasprintf("%s\n\n## Added by the user during the run\n\n%s", E.text, text);
+    free(E.text);
+    E.text = t;
+    /* the workers and the judge that work now: at their next request */
+    for (int i = 0; E.workers && i < E.nworkers; i++)
+        if (E.workers[i] && E.workers[i]->running) agent_steer(E.workers[i], text);
+    if (E.judge && E.judge->running) agent_steer(E.judge, text);
+    app_unlock();
+    return 1;
 }
 
 char *orch_status(void)

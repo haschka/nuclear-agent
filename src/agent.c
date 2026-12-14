@@ -165,6 +165,63 @@ void agent_inbox(agent_t *a, const char *text)
     app_wake();
 }
 
+void agent_steer(agent_t *a, const char *text)
+{
+    app_lock();
+    sl_push(&a->steer, text);
+    app_unlock();
+    app_wake();
+}
+
+int agent_steer_pending(agent_t *a)
+{
+    app_lock();
+    int n = (int)a->steer.n;
+    app_unlock();
+    return n;
+}
+
+char *agent_steer_peek(agent_t *a, int *n)
+{
+    app_lock();
+    *n = (int)a->steer.n;
+    char *s = a->steer.n ? xstrdup(a->steer.v[0]) : NULL;
+    app_unlock();
+    return s;
+}
+
+char *agent_steer_take(agent_t *a)
+{
+    strbuf b;
+    sb_init(&b);
+    app_lock();
+    for (size_t i = 0; i < a->steer.n; i++) sb_printf(&b, "%s%s", b.len ? "\n\n" : "", a->steer.v[i]);
+    sl_free(&a->steer);
+    sl_init(&a->steer);
+    app_unlock();
+    if (!b.len) {
+        sb_free(&b);
+        return NULL;
+    }
+    return sb_steal(&b);
+}
+
+/* before a request: the user's messages typed during the turn, each as a
+ * user message of its own, shown in the conversation */
+static void deliver_steer(agent_t *a)
+{
+    app_lock();
+    strlist l = a->steer;
+    sl_init(&a->steer);
+    app_unlock();
+    for (size_t i = 0; i < l.n; i++) {
+        msg_t *m = msg_user(l.v[i], NULL, 0);
+        m->midturn = 1;
+        agent_push(a, m);
+    }
+    sl_free(&l);
+}
+
 void agent_switch_endpoint(agent_t *a, endpoint_t *e)
 {
     if (!a || !e) return;
@@ -513,6 +570,7 @@ agent_t *agent_new(int kind, const char *name, endpoint_t *ep, int flags, agent_
     a->cwd = xstrdup(cwd ? cwd : A.cwd);
     a->proj_root = xstrdup(A.cwd);
     sl_init(&a->inbox);
+    sl_init(&a->steer);
     pthread_cond_init(&a->done_cv, NULL);
     a->state_ms = now_ms();
     if (a->depth >= 2) a->flags |= AF_NO_AGENT;
@@ -633,6 +691,12 @@ json_object *agent_messages_json(agent_t *a)
                 }
                 json_object_array_add(parts, text_part(sb_str(&m->content)));
                 json_object_object_add(o, "content", parts);
+            } else if (m->midturn) {
+                char *t = xasprintf("[The user sent this message while you were working. Take it into account "
+                                    "as you continue; every tool call so far has its result.]\n\n%s",
+                                    sb_str(&m->content));
+                json_object_object_add(o, "content", json_object_new_string(t));
+                free(t);
             } else {
                 json_object_object_add(o, "content", json_object_new_string(sb_str(&m->content)));
             }
@@ -1331,6 +1395,7 @@ int agent_run_turn(agent_t *a)
             break;
         }
         if (a->ep_next) apply_switch(a);
+        deliver_steer(a);
         deliver_inbox(a);
         int ctxw = ep_context(a->ep);
         if (CF.compact_at > 0 && a->ctx_tokens > (int)(CF.compact_at * ctxw)) {
@@ -1377,6 +1442,8 @@ int agent_run_turn(agent_t *a)
             }
             if (truncated)
                 agent_note(a, 0, "The answer was cut off at the max_tokens limit of %s.", a->ep->name);
+            /* the user wrote while it answered: one more step for that */
+            if (agent_steer_pending(a) && !a->cancel) continue;
             if (a->kind == AK_MAIN && orch_pending(a) && !a->cancel) {
                 /* it answered while subagents still work: their reports first */
                 char *rep = orch_wait(a, 0);

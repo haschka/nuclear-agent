@@ -56,6 +56,7 @@ typedef struct msg {
     char *model;       /* R_ASSISTANT: endpoint/model that wrote it */
     int note_slot;     /* R_NOTE: colour slot */
     int hidden;        /* sent but not shown (injected instructions) */
+    int midturn;       /* R_USER: typed while the agent worked; sent with a note saying so */
     int archived;      /* shown but no longer sent (before a compaction) */
     int masked;        /* R_TOOL: sent as a short placeholder (compaction) */
     int prompt_tokens, completion_tokens;
@@ -146,6 +147,7 @@ typedef struct agent {
     int unseen;          /* UI: new output since it was last shown */
     void *ud;            /* orchestration data */
     strlist inbox;       /* notes for the model, sent before its next request */
+    strlist steer;       /* the user's messages for the running turn: sent before its next request */
     long long last_exec_ms; /* when it last ran a command (bash) */
     long long turn_t0;   /* when the current turn started */
     endpoint_t *ep_next; /* switch to it before the next request (settings) */
@@ -221,6 +223,15 @@ agent_t *agent_new(int kind, const char *name, endpoint_t *ep, int flags, agent_
 msg_t *agent_push(agent_t *a, msg_t *m);
 /* a note for the model, added to its conversation before its next request */
 void agent_inbox(agent_t *a, const char *text);
+/* a message of the user for a's running turn: it reaches the model before
+ * its next request, after the results of the current tool calls (as in
+ * Claude Code), and the turn goes on with it */
+void agent_steer(agent_t *a, const char *text);
+int agent_steer_pending(agent_t *a);
+/* the first pending one (malloc'd, for the UI) or NULL; *n gets the count */
+char *agent_steer_peek(agent_t *a, int *n);
+/* take the pending ones back, joined by blank lines (malloc'd), or NULL */
+char *agent_steer_take(agent_t *a);
 /* move an agent to another endpoint: at its next request; a conversation
  * too long for the new context is compacted first, on the old endpoint */
 void agent_switch_endpoint(agent_t *a, endpoint_t *e);
@@ -330,5 +341,10 @@ int orch_apply_copy(agent_t *main, const char *copy_root, const char *what, int 
 void team_start(const char *text, const image_t *imgs, int nimgs);
 /* "plan", "ideate", ... while the pipeline runs, else NULL; malloc'd */
 char *team_status(void);
+/* a message of the user during a run of ensemble or team: added to the
+ * run's task (for the steps that start later) and given to every agent of
+ * the run that works now, at its next step. 1 if a run took it. */
+int orch_user_message(const char *text);
+int team_user_message(const char *text);
 
 #endif

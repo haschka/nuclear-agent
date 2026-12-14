@@ -53,6 +53,7 @@ static json_object *msg_json(const msg_t *m)
     if (m->status) json_object_object_add(o, "status", json_object_new_int(m->status));
     if (m->display_kind) json_object_object_add(o, "display_kind", json_object_new_int(m->display_kind));
     if (m->hidden) json_object_object_add(o, "hidden", json_object_new_boolean(1));
+    if (m->midturn) json_object_object_add(o, "midturn", json_object_new_boolean(1));
     if (m->archived) json_object_object_add(o, "archived", json_object_new_boolean(1));
     if (m->note_slot) json_object_object_add(o, "note_slot", json_object_new_int(m->note_slot));
     json_object_object_add(o, "t", json_object_new_int64(m->t_start));
@@ -106,6 +107,7 @@ static msg_t *msg_from(json_object *o)
     m->status = (int)jint(o, "status", 0);
     m->display_kind = (int)jint(o, "display_kind", 0);
     m->hidden = jbool(o, "hidden", 0);
+    m->midturn = jbool(o, "midturn", 0);
     m->archived = jbool(o, "archived", 0);
     m->note_slot = (int)jint(o, "note_slot", 0);
     m->t_start = jint(o, "t", 0);

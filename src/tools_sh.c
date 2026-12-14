@@ -431,6 +431,7 @@ static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
     if (ag && __sync_sub_and_fetch(&ag->bash_fg, 1) == 0) ag->bash_detach = 0;
     free(argv);
     sl_free(&keep);
+    free(tmpenv);
     free(script);
     if (rc == 0 && r.detached) {
         /* C-x &: it runs on as a job; the cwd file goes when it ends */
@@ -744,7 +745,7 @@ static int start_job(toolctx_t *c, const char *cmd, const sandbox_t *sb)
         free(path);
         return -1;
     }
-    char *tmpenv = tmpenv_of(c); /* kept for the child's argv; small */
+    char *tmpenv = tmpenv_of(c);
     strlist keep;
     sl_init(&keep);
     const char **argv = shell_argv_env(cmd, tmpenv, sb != NULL, &keep);
@@ -754,6 +755,7 @@ static int start_job(toolctx_t *c, const char *cmd, const sandbox_t *sb)
         close(ofd);
         free(argv);
         sl_free(&keep);
+        free(tmpenv);
         free(path);
         return -1;
     }
@@ -785,6 +787,7 @@ static int start_job(toolctx_t *c, const char *cmd, const sandbox_t *sb)
     close(ofd);
     free(argv);
     sl_free(&keep);
+    free(tmpenv);
     job_add(id, c->agent, cmd, pid, -1, path, NULL, 0);
     tool_out(c, "Started job job_%d (pid %d). You are told when it exits, so there is no need to poll; "
                 "job_output with job_id=job_%d reads its output meanwhile.",

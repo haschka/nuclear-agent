@@ -72,7 +72,7 @@ static struct {
     int natt;
     strlist hist;
     int hist_pos;
-    char *queued;        /* sent when the running turn ends */
+    strlist queue;       /* messages sent when the run ends (ensemble, team, with images) */
     /* kill ring */
     strlist kills;
     int last_yank_i;
@@ -516,7 +516,7 @@ static void draw_selection_line(int y, int x, int w, int li, const rline_t *l)
 /* most important first: what does not fit at the end is left out */
 static const char *const hints_idle[] = {"F1", "help", "RET", "send", "M-RET", "newline", "C-x m", "mode",
                                           "M-x", "commands", "C-x e", "model", "C-x i", "image", NULL};
-static const char *const hints_busy[] = {"F1", "help", "C-g", "cancel", "RET", "queue message",
+static const char *const hints_busy[] = {"F1", "help", "C-g", "cancel", "RET", "message",
                                           "C-x o", "agents", "C-t", "thinking", NULL};
 
 /* the top bar. What it shows, by importance: the state, YOLO or META-YOLO
@@ -872,6 +872,28 @@ static void draw_side_content(int y0, int x, int h, int w, int *view_row)
     S.side_total = y - vy0;
 }
 
+/* can a message typed now reach the running turn (single and orchestra:
+ * the main agent's own loop runs)? Ensemble and team runs take it when
+ * they end. */
+static int can_steer(void)
+{
+    app_lock();
+    int r = A.busy && A.main && A.main->running && (A.mode == MODE_SINGLE || A.mode == MODE_ORCHESTRA);
+    app_unlock();
+    return r;
+}
+
+/* the messages waiting: for the next step and for the end of the run */
+static int pending_count(char **first)
+{
+    int n = 0;
+    char *f = A.main ? agent_steer_peek(A.main, &n) : NULL;
+    if (!f && S.queue.n) f = xstrdup(S.queue.v[0]);
+    if (first) *first = f;
+    else free(f);
+    return n + (int)S.queue.n;
+}
+
 /* the activity line above the composer */
 static void draw_activity(int y, int x, int w)
 {
@@ -881,7 +903,7 @@ static void draw_activity(int y, int x, int w)
     int st = a->state;
     int busy = a->running || (a == A.main && A.busy);
     if (!busy && st != AS_ERROR) {
-        if (S.queued) put_str_ell(y, x, w, sty(C_DIM), "a message is queued");
+        if (S.queue.n) put_str_ell(y, x, w, sty(C_DIM), S.queue.n == 1 ? "a message is queued" : "messages are queued");
         return;
     }
     strbuf b;
@@ -997,7 +1019,11 @@ static void draw_composer(int y, int x, int h, int w, int *cy, int *cx)
     put_str(rows_y, x, 2, sty(C_PROMPT), G.arrow);
     const char *s = sb_str(&S.in);
     if (!S.in.len) {
-        const char *ph = A.busy ? "Type to queue a message for when this turn ends" : "Ask anything; @file, /commands, C-x i attaches an image";
+        const char *ph = !A.busy ? "Ask anything; @file, /commands, C-x i attaches an image"
+                         : can_steer() ? "Type a message: the agent reads it at its next step"
+                         : A.mode == MODE_ENSEMBLE || A.mode == MODE_TEAM
+                             ? "Type a message: the agents of the run read it at their next step"
+                             : "Type a message: it is sent when this run ends";
         put_str_ell(rows_y, x + 2, w - 2, sty(C_DIM), ph);
     }
     long ms = S.mark, me = (long)S.cur;
@@ -1157,6 +1183,7 @@ static void draw_help(void)
         "C-x c", "compact the conversation",
         "C-x j  /jobs", "background jobs: output, stop",
         "C-x &", "move the running command to the background",
+        "C-x q", "take the waiting messages back into the input",
         "C-x 1", "show or hide the side pane",
         "M-PgUp M-PgDn", "scroll the side pane (also: the wheel over it)",
         "M-x", "commands, with completion",
@@ -1294,6 +1321,26 @@ static void draw(void)
     hline_u(sep_y, cx0, cw, sty(C_BORDER), G.h);
     put_str(sep_y, COLS - 1, 1, sty(C_BORDER), G.rt);
     if (!S.follow) edge_text_right(sep_y, cx0 + cw - 1, cw / 2, sty(C_ACCENT), "more below (M->)");
+    {
+        /* the messages that wait, on the separator above the composer */
+        char *first = NULL;
+        int np = pending_count(&first);
+        if (np) {
+            for (char *q = first; *q; q++)
+                if (*q == '\n' || *q == '\t') *q = ' ';
+            char *t = np == 1 ? xasprintf("queued: %s", first) : xasprintf("%d queued: %s", np, first);
+            static const char hint[] = "C-x q edit";
+            int hw = (int)sizeof(hint) - 1 + 2;
+            int room = S.follow ? cw - 4 : cw / 2 - 2;
+            int tw = NA_MIN(u8_width(t) + 2, room - hw - 1);
+            if (tw > 8) {
+                edge_text(sep_y, cx0 + 1, tw, sty(C_ACCENT2), t);
+                edge_text(sep_y, cx0 + 1 + tw + 1, hw, sty(C_DIM), hint);
+            }
+            free(t);
+        }
+        free(first);
+    }
     draw_activity(act_y, cx0 + 1, cw - 1);
     int cy = -1, cxp = 0;
     draw_composer(comp_y, cx0 + 1, ch, cw - 1, &cy, &cxp);
@@ -3843,11 +3890,26 @@ static void submit(void)
         return;
     }
     if (A.busy) {
-        free(S.queued);
-        S.queued = xstrdup(trimmed);
+        /* single and orchestra: into the running turn, at its next step;
+         * else (and with attachments) when the run ends */
+        if (can_steer() && !S.natt) {
+            agent_steer(A.main, trimmed);
+            message(0, "Sent: the agent reads it at its next step (C-x q takes it back)");
+        } else if (!S.natt && orch_user_message(trimmed)) {
+            /* ensemble and team: given to the run's agents at once; here
+             * it stays in the conversation */
+            msg_t *m = msg_user(trimmed, NULL, 0);
+            m->midturn = 1;
+            agent_push(A.main, m);
+            message(0, "Sent to the agents of the run: each reads it at its next step");
+        } else {
+            sl_push(&S.queue, trimmed);
+            message(0, "Queued: it is sent when the run ends (C-x q takes it back)");
+        }
+        if (!sl_has(&S.hist, typed)) sl_push(&S.hist, typed);
+        S.hist_pos = (int)S.hist.n;
         sb_clear(&S.in);
         S.cur = 0;
-        message(0, "Queued: it is sent when the running turn ends");
         free(t);
         free(trimmed);
         free(typed);
@@ -4572,6 +4634,29 @@ static void on_key(int k)
         case 'c': run_command("compact"); break;
         case '1': S.side = !S.side; break;
         case 'u': composer_key(CTRL('_')); break;
+        case 'q': {
+            /* the waiting messages back into the composer, to change or drop */
+            char *left = A.main ? agent_steer_take(A.main) : NULL;
+            strbuf q;
+            sb_init(&q);
+            if (left) sb_add(&q, left);
+            for (size_t i = 0; i < S.queue.n; i++) sb_printf(&q, "%s%s", q.len ? "\n\n" : "", S.queue.v[i]);
+            sl_free(&S.queue);
+            sl_init(&S.queue);
+            free(left);
+            if (q.len) {
+                if (S.in.len) sb_add(&q, "\n\n");
+                sb_add(&q, sb_str(&S.in));
+                sb_clear(&S.in);
+                sb_add(&S.in, q.s);
+                S.cur = S.in.len;
+                message(0, "The waiting messages are back in the input");
+            } else {
+                message(0, "No message is waiting");
+            }
+            sb_free(&q);
+            break;
+        }
         case 'o':
         case 'a': {
             app_lock();
@@ -4602,10 +4687,10 @@ static void on_key(int k)
         if (S.mark >= 0) S.mark = -1;
         else if (S.sel_on) S.sel_on = 0;
         else if (A.busy) cancel_turn();
-        else if (S.queued) {
-            free(S.queued);
-            S.queued = NULL;
-            message(0, "The queued message was dropped");
+        else if (S.queue.n) {
+            sl_free(&S.queue);
+            sl_init(&S.queue);
+            message(0, "The queued messages were dropped");
         }
         return;
     case 27:
@@ -4710,6 +4795,7 @@ int app_run(void)
     S.mark = -1;
     sb_init(&S.in);
     sl_init(&S.hist);
+    sl_init(&S.queue);
     sl_init(&S.kills);
     sl_init(&S.undo_text);
     S.view = A.main;
@@ -4747,14 +4833,35 @@ int app_run(void)
             }
         }
         /* a queued message goes out when the turn ends */
-        if (was_busy && !A.busy && S.queued) {
-            char *q = S.queued;
-            S.queued = NULL;
-            sb_clear(&S.in);
-            sb_add(&S.in, q);
-            S.cur = S.in.len;
-            free(q);
-            submit();
+        if (was_busy && !A.busy) {
+            /* what did not reach the turn (it was cancelled, or the run
+             * takes messages only at its end) */
+            app_lock();
+            int cancelled = A.main->state == AS_CANCELLED;
+            app_unlock();
+            char *left = agent_steer_take(A.main);
+            strbuf q;
+            sb_init(&q);
+            if (left) sb_add(&q, left);
+            for (size_t i = 0; i < S.queue.n; i++) sb_printf(&q, "%s%s", q.len ? "\n\n" : "", S.queue.v[i]);
+            sl_free(&S.queue);
+            sl_init(&S.queue);
+            free(left);
+            if (q.len && cancelled) {
+                /* back to the composer, in front of what is being typed */
+                if (S.in.len) sb_add(&q, "\n\n");
+                sb_add(&q, sb_str(&S.in));
+                sb_clear(&S.in);
+                sb_add(&S.in, q.s);
+                S.cur = S.in.len;
+                message(0, "The turn was cancelled: your waiting messages are back in the input");
+            } else if (q.len) {
+                sb_clear(&S.in);
+                sb_add(&S.in, q.s);
+                S.cur = S.in.len;
+                submit();
+            }
+            sb_free(&q);
         }
         /* a job of the main agent ended while it was idle (or as its turn
          * ended): it continues with the note, as if told */

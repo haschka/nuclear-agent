@@ -1192,11 +1192,39 @@ out:
     app_unlock();
     if (main->cancel) agent_note(main, 0, "Cancelled.");
     free(final);
+    app_lock();
     free(C.dir);
     free(C.rel);
+    C.dir = C.rel = NULL; /* no run: team_user_message looks at it */
+    app_unlock();
     session_save();
     app_wake();
     return NULL;
+}
+
+int team_user_message(const char *text)
+{
+    app_lock();
+    if (!C.dir || !A.busy) {
+        app_unlock();
+        return 0;
+    }
+    /* the ledger's task: the steps that start later read it, and the
+     * candidates' copies get it with the other ledger files */
+    char *p = path_join(C.dir, "task.md");
+    char *old = file_read(p, NULL);
+    char *t = xasprintf("%s\n\n## Added by the user during the run\n\n%s\n", old ? old : "", text);
+    file_write(p, t, strlen(t));
+    free(t);
+    free(old);
+    free(p);
+    /* the steps that work now: at their next request */
+    for (int i = 0; i < A.nagents; i++) {
+        agent_t *a = A.agents[i];
+        if (a->kind == AK_TEAM && a->running) agent_steer(a, text);
+    }
+    app_unlock();
+    return 1;
 }
 
 void team_start(const char *text, const image_t *imgs, int nimgs)
