@@ -170,6 +170,7 @@ int main(int argc, char **argv)
     char *err = NULL;
     if (conf_load(config, &err) < 0) {
         fprintf(stderr, "nuclear-agent: %s\n", err);
+        free(err);
         return 1;
     }
     if (ascii) CF.ascii = 1;
@@ -279,6 +280,14 @@ int main(int argc, char **argv)
     session_save();
     jobs_kill_all();
     display_stop();
+    if (A.quit_unclean) {
+        /* an agent thread did not stop in time: freeing what it may still
+         * use (the servers, the exit handlers) could crash; the system
+         * reclaims it all, and the servers end with their pipes */
+        fprintf(stderr, "nuclear-agent: an agent did not stop in time; quitting without cleanup\n");
+        fflush(NULL);
+        _exit(rc);
+    }
     mcp_stop_all();
     lsp_stop_all();
     return rc;

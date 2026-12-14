@@ -206,6 +206,28 @@ char *agent_steer_take(agent_t *a)
     return sb_steal(&b);
 }
 
+void agent_steer_list(agent_t *a, strlist *l)
+{
+    app_lock();
+    for (size_t i = 0; i < a->steer.n; i++) sl_push(l, a->steer.v[i]);
+    app_unlock();
+}
+
+int agent_steer_remove(agent_t *a, const char *text)
+{
+    app_lock();
+    int found = 0;
+    for (size_t i = 0; i < a->steer.n && !found; i++)
+        if (!strcmp(a->steer.v[i], text)) {
+            free(a->steer.v[i]);
+            memmove(a->steer.v + i, a->steer.v + i + 1, sizeof(char *) * (a->steer.n - i - 1));
+            a->steer.n--;
+            found = 1;
+        }
+    app_unlock();
+    return found;
+}
+
 /* before a request: the user's messages typed during the turn, each as a
  * user message of its own, shown in the conversation */
 static void deliver_steer(agent_t *a)

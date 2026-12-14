@@ -92,6 +92,43 @@ static int on_progress(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_
     return x->cancel && *x->cancel ? 1 : 0;
 }
 
+/* curl_easy_perform with the cancel flag looked at every 200 ms in every
+ * phase: libcurl calls the progress function only now and then, not at
+ * all while a TLS handshake hangs, so C-g (and quitting, which waits for
+ * the agents) would wait for the connect timeout */
+static CURLcode run_transfer(CURL *h, xfer_t *x)
+{
+    CURLM *m = curl_multi_init();
+    if (!m) return curl_easy_perform(h);
+    if (curl_multi_add_handle(m, h) != CURLM_OK) {
+        curl_multi_cleanup(m);
+        return curl_easy_perform(h);
+    }
+    CURLcode rc = CURLE_OK;
+    int running = 1;
+    for (;;) {
+        if (curl_multi_perform(m, &running) != CURLM_OK) {
+            rc = CURLE_FAILED_INIT;
+            break;
+        }
+        if (!running) {
+            int q;
+            CURLMsg *msg;
+            while ((msg = curl_multi_info_read(m, &q)))
+                if (msg->msg == CURLMSG_DONE && msg->easy_handle == h) rc = msg->data.result;
+            break;
+        }
+        if (x->cancel && *x->cancel) {
+            rc = CURLE_ABORTED_BY_CALLBACK;
+            break;
+        }
+        curl_multi_poll(m, NULL, 0, 200, NULL);
+    }
+    curl_multi_remove_handle(m, h);
+    curl_multi_cleanup(m);
+    return rc;
+}
+
 static int perform(const char *method, const char *url, const char *const *headers, const char *body,
                    size_t blen, long timeout_ms, long connect_s, long idle_s, xfer_t *x)
 {
@@ -141,7 +178,7 @@ static int perform(const char *method, const char *url, const char *const *heade
             curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)blen);
         }
     }
-    CURLcode rc = curl_easy_perform(h);
+    CURLcode rc = run_transfer(h, x);
     long status = 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
     r->status = status;

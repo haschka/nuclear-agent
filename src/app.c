@@ -1183,6 +1183,7 @@ static void draw_help(void)
         "C-x c", "compact the conversation",
         "C-x j  /jobs", "background jobs: output, stop",
         "C-x &", "move the running command to the background",
+        "C-x Q  /queued", "the waiting messages: read, inject, edit, delete",
         "C-x q", "take the waiting messages back into the input",
         "C-x 1", "show or hide the side pane",
         "M-PgUp M-PgDn", "scroll the side pane (also: the wheel over it)",
@@ -1193,7 +1194,7 @@ static void draw_help(void)
         "", "",
         "mouse", "drag selects into PRIMARY, middle click pastes,",
         "", "click folds/unfolds, wheel scrolls, F2 gives the mouse back",
-        "/commands", "/mode /model /yolo /image /new /sessions /compact /tools /jobs /help",
+        "/commands", "/mode /model /yolo /image /new /sessions /compact /tools /jobs /queued /help",
     };
     int n = (int)ARRAY_LEN(keys) / 2;
     int kw = 0, dw = 0;
@@ -1329,7 +1330,7 @@ static void draw(void)
             for (char *q = first; *q; q++)
                 if (*q == '\n' || *q == '\t') *q = ' ';
             char *t = np == 1 ? xasprintf("queued: %s", first) : xasprintf("%d queued: %s", np, first);
-            static const char hint[] = "C-x q edit";
+            static const char hint[] = "C-x Q view";
             int hw = (int)sizeof(hint) - 1 + 2;
             int room = S.follow ? cw - 4 : cw / 2 - 2;
             int tw = NA_MIN(u8_width(t) + 2, room - hw - 1);
@@ -1682,7 +1683,7 @@ static const char *const commands[] = {
     "yolo", "tools", "attach-image", "compact", "cancel", "agents", "toggle-thinking",
     "toggle-tool-output", "toggle-side-pane", "copy-last-answer", "copy-conversation",
     "mouse", "probe-endpoints", "mcp-restart", "lsp-restart", "skills", "write-config", "help", "quit",
-    "jobs", "background-command",
+    "jobs", "background-command", "queued",
 };
 
 static void complete_command(const char *in, strlist *out)
@@ -3532,6 +3533,151 @@ static void cmd_jobs(void)
     }
 }
 
+/* a text in a box, read-only: arrows, PgUp PgDn, the wheel scroll; other keys close */
+static void view_text(const char *title, const char *text)
+{
+    int top = 0;
+    for (;;) {
+        draw();
+        int w = COLS - 4, h = LINES - 2;
+        int y = 1, x = 2, rows = h - 4;
+        if (rows < 1) rows = 1;
+        strlist lines;
+        sl_init(&lines);
+        wrap_text(text, w - 4 > 10 ? w - 4 : 10, &lines);
+        int nl = (int)lines.n, maxtop = nl > rows ? nl - rows : 0;
+        if (top > maxtop) top = maxtop;
+        if (top < 0) top = 0;
+        for (int r = 0; r < h; r++) fill(y + r, x, w, sty(C_NORMAL));
+        box_u(y, x, h, w, sty(C_ACCENT));
+        edge_text(y, x + 2, w - 4, sty(C_TITLE_FOCUS), title);
+        for (int r = 0; r < rows && top + r < nl; r++) put_str_ell(y + 2 + r, x + 2, w - 4, sty(C_NORMAL), lines.v[top + r]);
+        if (nl > rows) draw_scroll_edge(y + 2, x + w - 1, rows, top, nl);
+        edge_text_right(y + h - 1, x + w - 2, w - 4, sty(C_TITLE), nl > rows ? "PgUp PgDn  other keys close" : "any key closes");
+        refresh();
+        sl_free(&lines);
+        int k = ui_getkey(1000);
+        if (k < 0) {
+            wake_drain();
+            continue;
+        }
+        switch (k) {
+        case KEY_UP: case CTRL('p'): top--; break;
+        case KEY_DOWN: case CTRL('n'): top++; break;
+        case KEY_PPAGE: case KMETA | 'v': top -= rows; break;
+        case KEY_NPAGE: case CTRL('v'): case ' ': top += rows; break;
+        case KEY_HOME: case KMETA | '<': top = 0; break;
+        case KEY_END: case KMETA | '>': top = maxtop; break;
+        case KMOUSE: {
+            const mouse_ev *e = ui_last_mouse();
+            if (e->type == MB_WHEEL_UP) top -= 3;
+            else if (e->type == MB_WHEEL_DOWN) top += 3;
+            else if (e->type == MB_PRESS) return;
+            break;
+        }
+        case KEY_RESIZE: ui_force_full_redraw(); break;
+        default: return;
+        }
+    }
+}
+
+/* the waiting messages: those for the running turn's next step and those
+ * for the end of the run. RET reads one in full; i sends an end-of-run
+ * one into the running turn now; e takes one back into the composer; d
+ * drops it. Delivered ones leave the list as they go. */
+static void cmd_queued(void)
+{
+    int sel = 0;
+    for (;;) {
+        strlist steer;
+        sl_init(&steer);
+        if (A.main) agent_steer_list(A.main, &steer);
+        int ns = (int)steer.n, n = ns + (int)S.queue.n;
+        if (!n) {
+            sl_free(&steer);
+            message(0, "No message is waiting");
+            return;
+        }
+        if (sel >= n) sel = n - 1;
+        char **items = xcalloc((size_t)n, sizeof(char *));
+        for (int i = 0; i < n; i++) {
+            const char *t = i < ns ? steer.v[i] : S.queue.v[i - ns];
+            items[i] = xasprintf("%-11s %s", i < ns ? "next step" : "end of run", t);
+            for (char *q = items[i]; *q; q++)
+                if (*q == '\n' || *q == '\t') *q = ' ';
+        }
+        int r = menu_ex("Waiting messages", items, n, &sel, NULL, "RET read  i inject  e edit  d delete  C-g close",
+                        "ied");
+        for (int i = 0; i < n; i++) free(items[i]);
+        free(items);
+        if (r < 0 || sel < 0 || sel >= n) {
+            sl_free(&steer);
+            return;
+        }
+        int is_steer = sel < ns;
+        char *text = xstrdup(is_steer ? steer.v[sel] : S.queue.v[sel - ns]);
+        sl_free(&steer);
+        /* drop it from where it waits; a next-step one may have gone out meanwhile */
+        int gone = 0;
+#define TAKE_IT()                                                                   \
+        do {                                                                        \
+            if (is_steer) gone = !agent_steer_remove(A.main, text);                 \
+            else {                                                                  \
+                free(S.queue.v[sel - ns]);                                          \
+                memmove(S.queue.v + (sel - ns), S.queue.v + (sel - ns) + 1,         \
+                        sizeof(char *) * (S.queue.n - (size_t)(sel - ns) - 1));     \
+                S.queue.n--;                                                        \
+            }                                                                       \
+        } while (0)
+        if (r == 1000 + 'i') {
+            if (is_steer) {
+                message(0, "It goes out at the agent's next step already");
+            } else if (!A.busy) {
+                message(0, "The run has ended: it is sent now");
+            } else if (S.natt) {
+                /* the queue keeps the text; the attachments wait in the composer */
+                message(1, "An image is attached: it goes out with the waiting messages when the run ends");
+            } else if (can_steer()) {
+                TAKE_IT();
+                agent_steer(A.main, text);
+                message(0, "Injected: the agent reads it at its next step");
+            } else if (orch_user_message(text)) {
+                TAKE_IT();
+                msg_t *m = msg_user(text, NULL, 0);
+                m->midturn = 1;
+                agent_push(A.main, m);
+                message(0, "Injected: the agents of the run read it at their next step");
+            } else {
+                message(1, "The running turn cannot take messages; it waits for the end of the run");
+            }
+        } else if (r == 1000 + 'e') {
+            TAKE_IT();
+            if (gone) {
+                message(0, "It has just gone out to the agent");
+            } else {
+                strbuf q;
+                sb_init(&q);
+                sb_add(&q, text);
+                if (S.in.len) sb_printf(&q, "\n\n%s", sb_str(&S.in));
+                sb_clear(&S.in);
+                sb_add(&S.in, q.s);
+                S.cur = S.in.len;
+                sb_free(&q);
+                message(0, "The message is back in the input");
+                free(text);
+                return;
+            }
+        } else if (r == 1000 + 'd') {
+            TAKE_IT();
+            message(0, gone ? "It has just gone out to the agent" : "The message was dropped");
+        } else {
+            view_text(is_steer ? "Waiting message (next step)" : "Waiting message (end of run)", text);
+        }
+#undef TAKE_IT
+        free(text);
+    }
+}
+
 /* C-x &: the foreground command of the agent in view (or of any agent)
  * goes on as a background job; the agent gets its output so far */
 static void background_command(void)
@@ -3610,6 +3756,7 @@ static void run_command(const char *c)
     if (!strcmp(c, "new-session") || !strcmp(c, "new")) new_session();
     else if (!strcmp(c, "sessions")) cmd_sessions();
     else if (!strcmp(c, "jobs")) cmd_jobs();
+    else if (!strcmp(c, "queued")) cmd_queued();
     else if (!strcmp(c, "background-command")) background_command();
     else if (!strcmp(c, "mode-single") || !strcmp(c, "single")) cmd_mode(MODE_SINGLE);
     else if (!strcmp(c, "mode-ensemble") || !strcmp(c, "ensemble")) cmd_mode(MODE_ENSEMBLE);
@@ -3801,7 +3948,8 @@ static int slash_command(const char *t)
         else cmd_attach();
     } else if (!strcmp(c, "yolo") || !strcmp(c, "new") || !strcmp(c, "sessions") || !strcmp(c, "compact") ||
                !strcmp(c, "tools") || !strcmp(c, "help") || !strcmp(c, "quit") || !strcmp(c, "agents") ||
-               !strcmp(c, "cancel") || !strcmp(c, "settings") || !strcmp(c, "config") || !strcmp(c, "jobs")) {
+               !strcmp(c, "cancel") || !strcmp(c, "settings") || !strcmp(c, "config") || !strcmp(c, "jobs") ||
+               !strcmp(c, "queued")) {
         run_command(!strcmp(c, "new") ? "new-session" : c);
     } else if (!strcmp(c, "exit")) {
         S.quit = 1;
@@ -4634,6 +4782,7 @@ static void on_key(int k)
         case 'c': run_command("compact"); break;
         case '1': S.side = !S.side; break;
         case 'u': composer_key(CTRL('_')); break;
+        case 'Q': cmd_queued(); break;
         case 'q': {
             /* the waiting messages back into the composer, to change or drop */
             char *left = A.main ? agent_steer_take(A.main) : NULL;
@@ -4890,6 +5039,31 @@ int app_run(void)
     pthread_cond_broadcast(&A.perm_cv);
     app_unlock();
     orch_cancel();
+    /* the agents stop before anything is torn down: main() frees the jobs,
+     * the language and MCP servers, and the exit handlers run, while a
+     * thread still in a request or a tool would use them (free(): invalid
+     * size at quit). Cancelled requests and tools end within moments. */
+    long long until = now_ms() + 10000;
+    int shown = 0;
+    for (;;) {
+        app_lock();
+        int left = A.busy;
+        for (int i = 0; i < A.nagents && !left; i++) left = A.agents[i]->running;
+        app_unlock();
+        if (!left) break;
+        if (now_ms() > until) {
+            A.quit_unclean = 1;
+            break;
+        }
+        if (!shown && now_ms() > until - 9700) {
+            message(0, "Stopping the agents...");
+            draw();
+            shown = 1;
+        }
+        app_woken();
+        struct timespec ts = {0, 20 * 1000000};
+        nanosleep(&ts, NULL);
+    }
     ui_end();
     return 0;
 }

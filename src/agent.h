@@ -196,6 +196,7 @@ typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t perm_cv;
     int quitting;
+    int quit_unclean;     /* agent threads still ran when the UI ended: no teardown */
     int headless;        /* no UI: permissions are refused unless yolo */
     int job_wake;        /* a job of the main agent ended: continue it when idle */
     /* ensemble / orchestra bookkeeping (orchestra.c) */
@@ -232,6 +233,11 @@ int agent_steer_pending(agent_t *a);
 char *agent_steer_peek(agent_t *a, int *n);
 /* take the pending ones back, joined by blank lines (malloc'd), or NULL */
 char *agent_steer_take(agent_t *a);
+/* copies of the pending ones into l (for the UI) */
+void agent_steer_list(agent_t *a, strlist *l);
+/* remove the first pending one equal to text: 1, or 0 when it is gone
+ * (delivered in the meantime) */
+int agent_steer_remove(agent_t *a, const char *text);
 /* move an agent to another endpoint: at its next request; a conversation
  * too long for the new context is compacted first, on the old endpoint */
 void agent_switch_endpoint(agent_t *a, endpoint_t *e);
