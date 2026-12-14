@@ -632,9 +632,26 @@ void claims_release(agent_t *owner)
     pthread_mutex_unlock(&ft_mu);
 }
 
-int claims_check(agent_t *a, const char *p, char **why)
+/* p inside dir (or dir itself) */
+static int path_under(const char *p, const char *dir)
+{
+    size_t n = strlen(dir);
+    while (n > 1 && dir[n - 1] == '/') n--;
+    return !strncmp(p, dir, n) && (p[n] == '/' || !p[n]);
+}
+
+int claims_check(agent_t *a, const char *abs, char **why)
 {
     int own = 0, mine = 0, r = 0;
+    /* claims name project paths: an isolated agent's copy maps back */
+    char *p = NULL;
+    if (a && a->copy_root && a->proj_root && path_under(abs, a->copy_root))
+        p = xasprintf("%s%s", a->proj_root, abs + strlen(a->copy_root));
+    else
+        p = xstrdup(abs);
+    const char *root = a && a->proj_root ? a->proj_root : A.cwd;
+    /* the agent's own directory for the messages, where it resolves paths */
+    const char *base = a && a->cwd ? a->cwd : A.cwd;
     pthread_mutex_lock(&ft_mu);
     for (claim_t *c = claims; c; c = c->next) {
         int m = !strcmp(c->pat, p) || glob_match(c->pat, p);
@@ -642,30 +659,27 @@ int claims_check(agent_t *a, const char *p, char **why)
             own = 1;
             if (m) mine = 1;
         } else if (m && !r) {
-            char *pp = path_pretty(A.cwd, p);
+            char *pp = path_pretty(base, p);
             *why = xasprintf("%s belongs to the running subagent \"%s\" until it finishes; do not change "
                              "it now", pp, c->owner->name ? c->owner->name : "?");
             free(pp);
             r = -1;
         }
     }
-    if (!r && own && !mine) {
+    /* outside the project (scratch files in /tmp) nobody else works */
+    if (!r && own && !mine && path_under(p, root)) {
         strbuf b;
         sb_init(&b);
         for (claim_t *c = claims; c; c = c->next)
-            if (c->owner == a) {
-                char *pp = path_pretty(A.cwd, c->pat);
-                sb_printf(&b, "%s%s", b.len ? ", " : "", pp);
-                free(pp);
-            }
-        char *pp = path_pretty(A.cwd, p);
-        *why = xasprintf("You may only change the files of your task (%s), not %s. Other agents work "
-                         "on the other files; mention needed changes there in your report.", b.s, pp);
-        free(pp);
+            if (c->owner == a) sb_printf(&b, "%s%s", b.len ? ", " : "", c->pat);
+        *why = xasprintf("You may only change the files of your task in the project (%s), not %s. Other "
+                         "agents work on the other files; mention needed changes there in your report "
+                         "instead of making them another way.", b.s, p);
         sb_free(&b);
         r = -1;
     }
     pthread_mutex_unlock(&ft_mu);
+    free(p);
     return r;
 }
 
@@ -712,23 +726,6 @@ static int run_agent(toolctx_t *c, json_object *args, tool_t *t)
     int ro = jbool(args, "readonly", 1);
     if (A.mode != MODE_ORCHESTRA) ro = 1; /* outside the orchestra mode only research */
     char *err = NULL;
-    if (A.mode == MODE_ORCHESTRA && c->agent->kind == AK_MAIN) {
-        /* the master: in the background */
-        char *msg = NULL;
-        /* the brief: objective, context, deliverable */
-        strbuf brief;
-        sb_init(&brief);
-        const char *ctx = jstr(args, "context"), *del = jstr(args, "deliverable");
-        sb_printf(&brief, "# Your task\n%s", prompt);
-        if (!str_empty(ctx)) sb_printf(&brief, "\n\n# Context from the lead\n%s", ctx);
-        if (!str_empty(del)) sb_printf(&brief, "\n\n# What to deliver\n%s", del);
-        int id = orch_start_subagent(c->agent, brief.s, ep, ro, jget(args, "files"), jstr(args, "description"), &msg);
-        sb_free(&brief);
-        if (id < 0) tool_err(c, "The subagent was not started: %s", msg ? msg : "unknown error");
-        else tool_out(c, "%s", msg);
-        free(msg);
-        return 0;
-    }
     json_object *files = jget(args, "files");
     json_object *tmp = NULL;
     if (files && json_object_is_type(files, json_type_string)) {
@@ -739,6 +736,24 @@ static int run_agent(toolctx_t *c, json_object *args, tool_t *t)
             json_object_array_add(tmp, json_object_new_string(w));
         free(s);
         files = tmp;
+    }
+    if (A.mode == MODE_ORCHESTRA && c->agent->kind == AK_MAIN) {
+        /* the master: in the background */
+        char *msg = NULL;
+        /* the brief: objective, context, deliverable */
+        strbuf brief;
+        sb_init(&brief);
+        const char *ctx = jstr(args, "context"), *del = jstr(args, "deliverable");
+        sb_printf(&brief, "# Your task\n%s", prompt);
+        if (!str_empty(ctx)) sb_printf(&brief, "\n\n# Context from the lead\n%s", ctx);
+        if (!str_empty(del)) sb_printf(&brief, "\n\n# What to deliver\n%s", del);
+        int id = orch_start_subagent(c->agent, brief.s, ep, ro, files, jstr(args, "description"), &msg);
+        sb_free(&brief);
+        if (tmp) json_object_put(tmp);
+        if (id < 0) tool_err(c, "The subagent was not started: %s", msg ? msg : "unknown error");
+        else tool_out(c, "%s", msg);
+        free(msg);
+        return 0;
     }
     char *res = orch_run_subagent(c->agent, prompt, ep, ro, files, &err);
     if (tmp) json_object_put(tmp);

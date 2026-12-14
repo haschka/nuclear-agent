@@ -91,6 +91,71 @@ static void sub_slot_release(void)
     pthread_mutex_unlock(&sub_mu);
 }
 
+/* how well an absolute claim fits the tree: 2 the file exists, 1 the
+ * directory before its first glob character exists (a new file), 0 neither */
+static int claim_fit(const char *p)
+{
+    size_t g = strcspn(p, "*?[");
+    if (!p[g] && file_exists(p)) return 2;
+    char *d = xstrndup(p, g);
+    char *s = strrchr(d, '/');
+    if (s) *s = 0;
+    int r = *d && dir_exists(d) ? 1 : 0;
+    free(d);
+    return r;
+}
+
+/* a file of a task as an absolute path. Masters name them relative to the
+ * project, to their own working directory (which a cd in bash moves), or
+ * with the project's directory in front; the reading that fits the tree
+ * wins, else the one relative to the master's working directory */
+static char *claim_path_tree(agent_t *parent, const char *f);
+
+static char *claim_path(agent_t *parent, const char *f)
+{
+    char *p = claim_path_tree(parent, f);
+    /* claims name project paths: an isolated master's copy maps back */
+    const char *cr = parent->copy_root;
+    size_t n = cr ? strlen(cr) : 0;
+    if (n && parent->proj_root && !strncmp(p, cr, n) && (p[n] == '/' || !p[n])) {
+        char *m = xasprintf("%s%s", parent->proj_root, p + n);
+        free(p);
+        p = m;
+    }
+    return p;
+}
+
+static char *claim_path_tree(agent_t *parent, const char *f)
+{
+    char *best = path_resolve(parent->cwd, f);
+    if (f[0] == '/' || f[0] == '~') return best;
+    int fit = claim_fit(best);
+    const char *root = parent->proj_root ? parent->proj_root : A.cwd;
+    const char *bases[2] = {root, NULL};
+    char *strip = NULL;
+    /* "proj/src/x.c" inside proj */
+    const char *bn = path_base(parent->cwd);
+    size_t bl = strlen(bn);
+    if (bl && !strncmp(f, bn, bl) && f[bl] == '/') {
+        strip = xstrdup(f + bl + 1);
+        bases[1] = parent->cwd;
+    }
+    for (int i = 0; i < 2 && fit < 2; i++) {
+        if (!bases[i]) continue;
+        char *c = path_resolve(bases[i], i == 1 ? strip : f);
+        int cf = claim_fit(c);
+        if (cf > fit) {
+            free(best);
+            best = c;
+            fit = cf;
+        } else {
+            free(c);
+        }
+    }
+    free(strip);
+    return best;
+}
+
 /* a subagent, ready to run: its task pushed, its files claimed; NULL and
  * *err when the endpoint is unknown or a file is claimed by another */
 static agent_t *sub_create(agent_t *parent, const char *task, const char *endpoint_name, int readonly,
@@ -127,7 +192,7 @@ static agent_t *sub_create(agent_t *parent, const char *task, const char *endpoi
     if (!readonly && files && json_object_is_type(files, json_type_array)) {
         for (size_t i = 0; i < json_object_array_length(files); i++) {
             const char *f = json_object_get_string(json_object_array_get_idx(files, i));
-            if (f && *f) sl_push_own(&pats, path_join(parent->cwd, f));
+            if (f && *f) sl_push_own(&pats, claim_path(parent, f));
         }
     }
     agent_t *a = agent_new(AK_SUB, name, ep, (readonly ? AF_READONLY : 0) | AF_NO_ASK | AF_NO_AGENT, parent,
@@ -152,12 +217,11 @@ static agent_t *sub_create(agent_t *parent, const char *task, const char *endpoi
         strbuf t;
         sb_init(&t);
         sb_add(&t, task);
-        sb_add(&t, "\n\nFiles you may change (other agents work on other files at the same time): ");
-        for (size_t i = 0; i < pats.n; i++) {
-            char *pp = path_pretty(parent->cwd, pats.v[i]);
-            sb_printf(&t, "%s%s", i ? ", " : "", pp);
-            free(pp);
-        }
+        /* absolute: the subagent's working directory may differ from the
+         * one the master named them in */
+        sb_add(&t, "\n\nFiles you may change in the project (other agents work on other files at the same "
+                   "time; scratch files outside the project are fine): ");
+        for (size_t i = 0; i < pats.n; i++) sb_printf(&t, "%s%s", i ? ", " : "", pats.v[i]);
         agent_push(a, msg_user(t.s, NULL, 0));
         sb_free(&t);
     } else {
