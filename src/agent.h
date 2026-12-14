@@ -310,6 +310,9 @@ int orch_start_subagent(agent_t *parent, const char *task, const char *endpoint_
                         json_object *files, const char *desc, char **msg);
 char *orch_wait(agent_t *parent, int timeout_s);
 int orch_pending(agent_t *parent);
+/* the free subagent slots of the orchestra master: their number, and the
+ * endpoints with them ("ep2, ep3: 2") in *names (malloc'd) */
+int orch_free_slots(agent_t *parent, char **names);
 int orch_stop_subagent(agent_t *parent, int id, char **msg);
 /* a subagent that changes files finished after the master last ran a
  * command: the integrated result is not verified yet */

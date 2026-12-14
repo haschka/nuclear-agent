@@ -21,8 +21,9 @@
  *
  * Pass or fail is never a model's call: team.test_command decides, or,
  * without one, check.sh, written at the same time as the plan. Without
- * any check there is nothing to choose by: one candidate, in the project,
- * and its manager declares it done.
+ * any check there is nothing to choose by: the candidates still run, each
+ * in its own copy, until their managers declare them done, and candidate 1
+ * is applied, reported as not verified.
  *
  * Endpoints: team.plan / ideate[] / solve / review (the manager) / repair
  * (later workers) when set; otherwise spread over the live endpoints and
@@ -305,7 +306,7 @@ typedef struct {
     int k;            /* 1-based */
     endpoint_t *ep;   /* its lane's */
     int idea;         /* 0-based proposal it starts from */
-    char *copy;       /* its private copy; NULL: the project itself */
+    char *copy;       /* its private copy; NULL until its lane made it */
     char *cdir;       /* its folder in the ledger, as the agents see it */
     char *pdir;       /* the same folder in the project's ledger */
     agent_t *cur;     /* the agent working for it now (under the app lock) */
@@ -728,11 +729,10 @@ static void cand_run(cand_t *c, int restart)
     free(dfiles);
 }
 
-/* a lane: one endpoint slot that runs candidates until one passes or the
- * budget is spent */
+/* a lane: one endpoint slot that runs candidates, each in its own copy,
+ * until one passes or the budget is spent */
 typedef struct {
     endpoint_t *ep;
-    int use_project; /* no check: the one candidate works in the project */
 } lane_t;
 
 static pthread_mutex_t lane_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -755,25 +755,21 @@ static void *lane_thread(void *p)
         char *rel = xasprintf("cand-%d", c->k);
         c->pdir = path_join(C.dir, rel);
         mkdir_p(c->pdir);
-        if (l->use_project) {
-            c->cdir = xstrdup(c->pdir);
-        } else {
-            char *err = NULL;
-            pthread_mutex_lock(&lane_mu); /* one copy at a time: the disk, not the nodes, is the limit */
-            c->copy = orch_copy_make(100 + i, &err);
-            pthread_mutex_unlock(&lane_mu);
-            if (!c->copy) {
-                agent_note(A.main, 0, "Team: candidate %d: %s", c->k, err);
-                free(err);
-                c->ended = xstrdup("no copy");
-                free(rel);
-                break;
-            }
-            char *cr = path_join(C.rel, rel);
-            c->cdir = path_join(c->copy, cr);
-            free(cr);
-            mkdir_p(c->cdir);
+        char *err = NULL;
+        pthread_mutex_lock(&lane_mu); /* one copy at a time: the disk, not the nodes, is the limit */
+        c->copy = orch_copy_make(100 + i, &err);
+        pthread_mutex_unlock(&lane_mu);
+        if (!c->copy) {
+            agent_note(A.main, 0, "Team: candidate %d: %s", c->k, err);
+            free(err);
+            c->ended = xstrdup("no copy");
+            free(rel);
+            break;
         }
+        char *cr = path_join(C.rel, rel);
+        c->cdir = path_join(c->copy, cr);
+        free(cr);
+        mkdir_p(c->cdir);
         free(rel);
         app_lock();
         c->started = 1;
@@ -1063,9 +1059,9 @@ static void *team_thread(void *p)
                 int cap = CF.team.solvers > 0 || fixed ? MAX_CANDS : NA_MIN(slots(e), 2);
                 if (given[j] > r || given[j] >= cap) continue;
                 given[j]++;
-                lanes[nlanes++] = (lane_t){e, 0};
+                lanes[nlanes++] = (lane_t){e};
             }
-        if (!nlanes) lanes[nlanes++] = (lane_t){role_ep(NULL, 0), 0};
+        if (!nlanes) lanes[nlanes++] = (lane_t){role_ep(NULL, 0)};
         orch_copies_begin();
         copies = 1;
         lanes_total = nlanes;

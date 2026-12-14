@@ -467,6 +467,9 @@ static char *system_prompt(agent_t *a)
                "4. Repeat until every subtask is done and checked; then verify the whole (build, "
                "tests) and answer. Keep all endpoints busy while work remains; do only small "
                "things yourself.\n"
+               "Every request is planned like this, follow-ups too: feedback, bug reports and "
+               "\"it does not work\" usually touch several places, and their diagnosis and testing "
+               "can run beside each other.\n"
                "Effort: a question or a change in one place needs no team: do it yourself. Spread "
                "out reading, searching, research and reviews freely: they never conflict. Parallel "
                "changes conflict easily (each writer makes its own hidden decisions): split them "
@@ -1381,6 +1384,9 @@ int agent_run_turn(agent_t *a)
     unsigned long recent[16];
     int nrecent = 0;
     int empty_retries = 0, overflow_tries = 0, verify_nudged = 0;
+    /* the orchestra master's own tool calls since it last started or
+     * waited for a subagent, and when to remind it of idle slots */
+    int own_calls = 0, own_nudge_at = 12;
     a->turn_t0 = now_ms();
     a->steps = 0;
     int rc = 0;
@@ -1467,6 +1473,33 @@ int agent_run_turn(agent_t *a)
             break;
         }
         run_tools(a, m, recent, &nrecent);
+        if (a->kind == AK_MAIN && A.mode == MODE_ORCHESTRA && !a->cancel) {
+            for (int i = 0; i < m->ncalls; i++) {
+                const char *n = m->calls[i].name ? m->calls[i].name : "";
+                if (!strcmp(n, "agent") || !strcmp(n, "wait") || !strcmp(n, "stop_agent")) {
+                    own_calls = 0;
+                    own_nudge_at = 12;
+                } else {
+                    own_calls++;
+                }
+            }
+            if (own_calls >= own_nudge_at) {
+                /* a long stretch alone while endpoints idle: remind it, less often each time */
+                own_nudge_at = own_calls + NA_MAX(15, own_calls);
+                char *names = NULL;
+                int nf = orch_free_slots(a, &names);
+                if (nf > 0) {
+                    char *t = xasprintf("You have made %d tool calls yourself since you last started or waited "
+                                        "for a subagent, while %d subagent slot%s free (%s). Hand off what is "
+                                        "independent now (reproducing or narrowing a bug, a test run, a separate "
+                                        "file or area, research) and keep the integration and small fixes.",
+                                        own_calls, nf, nf == 1 ? " is" : "s are", names);
+                    agent_inbox(a, t);
+                    free(t);
+                }
+                free(names);
+            }
+        }
         if (a->cancel) {
             rc = -1;
             break;

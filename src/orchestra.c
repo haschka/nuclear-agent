@@ -180,6 +180,28 @@ static int ep_free_for(const agent_t *parent, const endpoint_t *ep)
     return (ep->parallel > 0 ? ep->parallel : 1) - used;
 }
 
+int orch_free_slots(agent_t *parent, char **names)
+{
+    strbuf b;
+    sb_init(&b);
+    int total = 0;
+    pthread_mutex_lock(&sub_mu);
+    for (int i = 0; i < CF.neps; i++) {
+        endpoint_t *e = &CF.eps[i];
+        if (e->removed) continue;
+        if (CF.orchestra.workers.n && !sl_has(&CF.orchestra.workers, e->name)) continue;
+        int fr = ep_free_for(parent, e);
+        if (fr <= 0) continue;
+        total += fr;
+        if (fr > 1) sb_printf(&b, "%s%s: %d", b.len ? ", " : "", e->name, fr);
+        else sb_printf(&b, "%s%s", b.len ? ", " : "", e->name);
+    }
+    pthread_mutex_unlock(&sub_mu);
+    if (names) *names = sb_steal(&b);
+    else sb_free(&b);
+    return total;
+}
+
 /* the orchestra worker endpoint with the most free slots for parent, NULL
  * when none has one (sub_mu held). Ties go to the later endpoint: masters
  * hand out a batch in the listed order, so a task moved off a full one
@@ -2006,6 +2028,22 @@ void orch_submit(const char *text, const image_t *imgs, int nimgs)
     if (A.mode == MODE_TEAM) {
         team_start(text, imgs, nimgs);
         return;
+    }
+    if (A.mode == MODE_ORCHESTRA) {
+        /* every request is planned, follow-ups too: the master tends to
+         * work alone after the first one, while the endpoints idle */
+        char *names = NULL;
+        int nf = orch_free_slots(main, &names);
+        if (nf > 0) {
+            char *t = xasprintf("Orchestra: %d subagent slot%s free (%s). Plan this request as the Orchestration "
+                                "section says, also when it is a follow-up, feedback or a bug report: hand what "
+                                "is independent to subagents (reproducing and narrowing a bug, testing, separate "
+                                "files or areas, research) and keep the integration and small fixes.",
+                                nf, nf == 1 ? " is" : "s are", names);
+            agent_inbox(main, t);
+            free(t);
+        }
+        free(names);
     }
     if (A.mode != MODE_ENSEMBLE) {
         agent_start(main);
