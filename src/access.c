@@ -208,7 +208,9 @@ static void agent_dirs(agent_t *a, strlist *rw, strlist *ro)
     sl_init(rw);
     sl_init(ro);
     pthread_mutex_lock(&mu);
-    if (project) sl_push(rw, project);
+    /* an isolated worker (ensemble, team) changes only its copy: the
+     * project itself is read-only for it (shell and file tools alike) */
+    if (project) sl_push(a && a->copy_root ? ro : rw, project);
     for (size_t i = 0; i < g_write.n; i++) sl_push(rw, g_write.v[i]);
     for (size_t i = 0; i < g_read.n; i++) sl_push(ro, g_read.v[i]);
     pthread_mutex_unlock(&mu);
@@ -271,7 +273,7 @@ static int tmp_owned(const char *p)
 int access_check(agent_t *a, const char *abs, int write, char **why)
 {
     *why = NULL;
-    if (!project || CF.unconfined) return 0; /* not set up (tests), or meta-yolo */
+    if (!project || CF.unconfined) return 0; /* not set up (tests), or unconfined */
     char *r = real_of(abs);
     strlist rw, ro;
     agent_dirs(a, &rw, &ro);

@@ -862,6 +862,9 @@ static void doc_free_all(srv_t *s)
 static void srv_stop(srv_t *s)
 {
     pthread_mutex_lock(&L);
+    /* another thread stops it already (the UI's restart and the tool at
+     * once): wait for that, do not join and close twice */
+    while (s->stopping) pthread_cond_wait(&CV, &L);
     if (!s->pid) {
         s->state = S_OFF;
         pthread_mutex_unlock(&L);
@@ -1885,8 +1888,8 @@ static int t_rename(toolctx_t *c, json_object *args, tool_t *t)
     if (res) json_object_put(res);
     for (int i = 0; i < nf && !err; i++) {
         char *why = NULL;
-        if (access_check(c->agent, fv[i].path, 1, &why) < 0) {
-            err = xasprintf("the rename would change a file you may not change: %s", why);
+        if (access_check(c->agent, fv[i].path, 1, &why) < 0 || claims_check(c->agent, fv[i].path, &why)) {
+            err = xasprintf("the rename would change a file you may not change: %s", why ? why : "?");
             free(why);
         }
     }

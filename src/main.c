@@ -38,8 +38,9 @@ static void usage(FILE *f)
             "  -y, --yolo            run tools without asking\n"
             "  -C, --cwd DIR         work in DIR\n"
             "      --trust           trust the directory for this run (no question)\n"
-            "      --unconfined      meta-yolo: no trust question, no access limits, no sandbox,\n"
-            "                        no questions at all (only inside a sandboxed VM; also --meta-yolo)\n"
+            "      --unconfined      no trust question, no access limits, no sandbox (only inside a\n"
+            "                        sandboxed VM); tools still ask unless --yolo is given too\n"
+            "      --meta-yolo       --unconfined and --yolo together\n"
             "      --allow-read DIR  let the models read DIR too (this run)\n"
             "      --allow-write DIR let the models read and change DIR too (this run)\n"
             "      --config FILE     use this configuration file only\n"
@@ -109,7 +110,7 @@ int main(int argc, char **argv)
         {"no-mcp", no_argument, 0, 5},        {"help", no_argument, 0, 'h'},
         {"version", no_argument, 0, 'V'},     {"trust", no_argument, 0, 6},
         {"allow-read", required_argument, 0, 7}, {"allow-write", required_argument, 0, 8},
-        {"unconfined", no_argument, 0, 9},    {"meta-yolo", no_argument, 0, 9},
+        {"unconfined", no_argument, 0, 9},    {"meta-yolo", no_argument, 0, 10},
         {0, 0, 0, 0}};
     const char *mode = NULL, *ep = NULL, *sess = NULL, *config = NULL, *cwd = NULL;
     int cont = 0, print = 0, yolo = 0, init = 0, ascii = 0, nomouse = 0, nomcp = 0, trust = 0, unconfined = 0;
@@ -138,6 +139,7 @@ int main(int argc, char **argv)
         case 7: sl_push(&allow_r, optarg); break;
         case 8: sl_push(&allow_w, optarg); break;
         case 9: unconfined = 1; break;
+        case 10: unconfined = yolo = 1; break;
         case 'h': usage(stdout); return 0;
         case 'V': printf("nuclear-agent %s\n", NA_VERSION); return 0;
         default: usage(stderr); return 2;
@@ -162,7 +164,6 @@ int main(int argc, char **argv)
     {
         char d[PATH_MAX];
         if (!getcwd(d, sizeof(d))) strcpy(d, ".");
-        if (!unconfined) unconfined = conf_peek_unconfined(config);
         if (!trust_check(d, trust || unconfined)) return 1;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -175,9 +176,9 @@ int main(int argc, char **argv)
     }
     if (ascii) CF.ascii = 1;
     if (nomouse) CF.mouse = 0;
-    if (yolo) CF.yolo = 1;
-    if (unconfined) CF.unconfined = 1;
-    if (CF.unconfined) CF.yolo = 1; /* meta-yolo includes yolo */
+    /* only the command line (and the UI later) sets these: never a file */
+    CF.yolo = yolo;
+    CF.unconfined = unconfined;
     if (mode) {
         int m = mode_from_name(mode);
         if (m < 0) {
@@ -201,8 +202,8 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < allow_r.n; i++) access_grant(allow_r.v[i], 0, 0);
     for (size_t i = 0; i < allow_w.n; i++) access_grant(allow_w.v[i], 1, 0);
     if (CF.unconfined)
-        fprintf(stderr, "nuclear-agent: UNCONFINED (meta-yolo): the models can read and change all your files "
-                        "and nothing asks\n");
+        fprintf(stderr, "nuclear-agent: UNCONFINED: the models can read and change all your files%s\n",
+                CF.yolo ? ", and nothing asks (YOLO)" : "; tools still ask (no --yolo)");
     else {
         const char *why = NULL;
         if (!sandbox_available(&why))

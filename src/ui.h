@@ -70,6 +70,13 @@ void draw_scroll_edge(int y, int x, int h, long top, long total);
 #define KQUIT 0x8000000  /* ui_getkey: the terminal hung up or a quit was requested:
                             every dialog closes (as with C-g) and the program ends */
 #define CTRL(c) ((c) & 0x1f)
+/* ui_getkey: ncurses' extended keys (above KEY_MAX) are not characters:
+ * Ctrl+arrows get these codes, any other one KEXT | code (never inserted) */
+#define KEXT 0x10000000
+#define KCTRL_UP (KEXT | 0x1001)
+#define KCTRL_DOWN (KEXT | 0x1002)
+#define KCTRL_LEFT (KEXT | 0x1003)
+#define KCTRL_RIGHT (KEXT | 0x1004)
 
 /* ask ui_getkey to return KQUIT from now on (async-signal-safe: for
  * SIGTERM and SIGHUP handlers); whether that happened */

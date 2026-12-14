@@ -680,6 +680,14 @@ static int download_run(toolctx_t *c, json_object *args, tool_t *t)
     }
     char *path = tool_path_access(c, fp, 1);
     if (!path) return -1;
+    char *why = NULL;
+    if (claims_check(c->agent, path, &why)) {
+        /* a file another subagent of the orchestra works on */
+        tool_err(c, "%s", why);
+        free(why);
+        free(path);
+        return -1;
+    }
     if (dir_exists(path)) {
         tool_err(c, "%s is a directory: give a file name", path);
         free(path);

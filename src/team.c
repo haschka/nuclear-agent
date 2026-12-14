@@ -325,7 +325,8 @@ static struct {
     long long deadline; /* ms, 0: none */
 } C;
 
-static int over(void) { return C.winner >= 0 || A.main->cancel || C.expired; }
+static int run_finished; /* the lanes are done: the preparation is no longer needed */
+static int over(void) { return C.winner >= 0 || A.main->cancel || C.expired || run_finished; }
 
 /* stop the preparation's agents (a winner or the budget ends it) */
 static void prep_cancel(void)
@@ -749,6 +750,10 @@ static void *lane_thread(void *p)
         if (i < 0) break;
         cand_t *c = &C.c[i];
         c->k = i + 1;
+        /* an endpoint deleted during the run: the lane goes on elsewhere */
+        app_lock();
+        if (l->ep->removed) l->ep = role_ep(NULL, i);
+        app_unlock();
         c->ep = l->ep;
         c->idea = -1; /* chosen when the proposals exist */
         c->res = -1;
@@ -956,7 +961,6 @@ static void *prep_thread(void *p)
 }
 
 /* the time budget: when it is spent, every agent of the run stops */
-static int run_finished;
 
 static void *watch_thread(void *p)
 {

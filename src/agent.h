@@ -135,6 +135,11 @@ typedef struct agent {
     /* control */
     volatile int cancel; /* set by the UI: stop the current turn */
     volatile int bash_fg;     /* bash commands running in the foreground */
+    int sub_place;            /* a subagent holding a place among max_parallel (under sub_mu) */
+    int sub_waiting;          /* ... waiting for one: it does not use its endpoint yet and
+                                 chooses it again when it starts */
+    char *otool;              /* the orchestra master's agent tool, built once (prefix cache) */
+    int otool_gen;
     volatile int bash_detach; /* set by the UI: move them to the background */
     int running;         /* a thread works for it */
     pthread_t th;
@@ -170,6 +175,7 @@ typedef struct perm_req {
     /* a question from the model instead of a permission */
     int is_question;
     strlist options;
+    int force;           /* asks even in yolo mode: Y (yolo) does not answer it */
     /* the answer */
     int answered;
     int allow;           /* 1 allow, 0 deny */
@@ -189,6 +195,7 @@ typedef struct {
     changed_file_t *files;
     int nfiles;
     perm_req_t *perms;   /* pending questions, oldest first */
+    perm_req_t *perms_dead; /* answered or abandoned, freed by the UI (perm_reap) */
     strlist session_allowed; /* patterns allowed for this session */
     int busy;            /* a turn is running (any agent) */
     long long tok_total;
@@ -288,6 +295,8 @@ int perm_ask_ex(agent_t *a, const char *tool, const char *summary, const char *d
 char *ask_user(agent_t *a, const char *question, const strlist *options);
 /* UI side: answer the oldest pending request; always: remember pattern */
 void perm_answer(perm_req_t *r, int allow, int always, const char *reply);
+/* free the requests the agents are done with (UI thread, holding none) */
+void perm_reap(void);
 /* does an allowed_tools pattern list allow tool with subject (the bash
  * command, ...)? */
 int perm_pattern_match(const strlist *pats, const char *tool, const char *subject);
@@ -319,6 +328,16 @@ int orch_pending(agent_t *parent);
 /* the free subagent slots of the orchestra master: their number, and the
  * endpoints with them ("ep2, ep3: 2") in *names (malloc'd) */
 int orch_free_slots(agent_t *parent, char **names);
+/* may the orchestra give subagents to e? orchestra.workers when it names
+ * live endpoints, else every live endpoint */
+int orch_worker_ep(const endpoint_t *e);
+/* a free worker endpoint for an orchestra subagent queued for a busy one
+ * before its first request (it loses nothing by moving), or NULL. Takes
+ * the orchestra lock: call without the app lock. */
+endpoint_t *orch_better_ep(agent_t *a);
+/* the generation of the orchestra's team: the master's agent tool is
+ * rebuilt when it changes */
+int orch_team_gen(void);
 int orch_stop_subagent(agent_t *parent, int id, char **msg);
 /* a subagent that changes files finished after the master last ran a
  * command: the integrated result is not verified yet */

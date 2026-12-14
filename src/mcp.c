@@ -423,8 +423,9 @@ static int stdio_start(server_t *s, int gen, char **err)
     char *cwd = xcwd ? path_resolve(A.cwd, xcwd) : NULL;
     free(xcwd);
 
-    free(s->log_path);
-    s->log_path = xasprintf("%s/mcp-%s.log", data_dir(), sname(s));
+    /* the same path every start, set once: a reader of the previous start
+     * may still be in log_tail with it */
+    if (!s->log_path) s->log_path = xasprintf("%s/mcp-%s.log", data_dir(), sname(s));
     int logfd = open(s->log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (logfd >= 0) {
         time_t t = time(NULL);
@@ -435,9 +436,12 @@ static int stdio_start(server_t *s, int gen, char **err)
         dprintf(logfd, "--- nuclear-agent start %s: %s\n", ts, cmd);
     }
 
-    int in[2], out[2], ep[2];
+    int in[2] = {-1, -1}, out[2] = {-1, -1}, ep[2] = {-1, -1};
     if (pipe2(in, O_CLOEXEC) < 0 || pipe2(out, O_CLOEXEC) < 0 || pipe2(ep, O_CLOEXEC) < 0) {
         *err = xasprintf("pipe: %s", strerror(errno));
+        int all[] = {in[0], in[1], out[0], out[1], ep[0], ep[1]};
+        for (int i = 0; i < 6; i++)
+            if (all[i] >= 0) close(all[i]);
         if (logfd >= 0) close(logfd);
         sl_free(&argv);
         sl_free(&envv);

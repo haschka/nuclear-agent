@@ -7,24 +7,38 @@
  * tmpfs, /new, receives bind mounts of the allowed directories from
  * /old; then /new becomes the root and the old one is detached, so
  * nothing else can be reached. Every string is prepared in the parent:
- * after fork in a threaded program the child must not allocate. */
+ * after fork in a threaded program the child must not allocate.
+ *
+ * /tmp and /run are shared with the host, and they hold the control
+ * sockets of programs outside the sandbox (docker, tmux, ssh-agent, the X
+ * server, ...): connecting to one would be an escape (docker run -v /:/x,
+ * tmux send-keys). Their sockets get /dev/null bound over them, except
+ * those the agent's own commands made in /tmp during this session (a test
+ * server it started) and the private test display's. Abstract sockets are
+ * blocked with Landlock where the kernel has it (6.12+), and /dev/pts is
+ * a private instance, so no command can write into the user's terminals. */
 #define _GNU_SOURCE
 #include "sandbox.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+#include "tools.h"
 
 #ifndef MOUNT_ATTR_RDONLY
 #define MOUNT_ATTR_RDONLY 0x00000001
@@ -37,7 +51,7 @@ struct na_mount_attr {
     unsigned long long attr_set, attr_clr, propagation, userns_fd;
 };
 
-enum { OP_DIR, OP_SYMLINK, OP_BIND_RO, OP_BIND_RW, OP_TMPFS };
+enum { OP_DIR, OP_SYMLINK, OP_BIND_RO, OP_BIND_RW, OP_TMPFS, OP_HIDE, OP_DEVPTS };
 
 typedef struct {
     int kind;
@@ -73,6 +87,62 @@ static void add_dir(sandbox_t *sb, const char *path, int rw)
     op_add(sb, rw ? OP_BIND_RW : OP_BIND_RO, src, dst);
     free(src);
     free(dst);
+}
+
+/* ---- the host's sockets ------------------------------------------------ */
+
+static time_t t_start; /* when this process started: older sockets are not ours */
+__attribute__((constructor)) static void note_start(void) { t_start = time(NULL); }
+
+/* top-level names in /tmp whose sockets belong to the user's own programs,
+ * whenever they were made */
+static int sensitive_tmp(const char *name)
+{
+    static const char *const pre[] = {"tmux-", ".X11-unix", "ssh-", ".ICE-unix", "screen", "dbus-",
+                                      "emacs", "kitty", ".font-unix", "pulse-", "systemd-", NULL};
+    for (int i = 0; pre[i]; i++)
+        if (!strncmp(name, pre[i], strlen(pre[i]))) return 1;
+    return 0;
+}
+
+static int under(const char *p, const char *dir)
+{
+    size_t n = strlen(dir);
+    return n > 1 && !strncmp(p, dir, n) && (p[n] == '/' || !p[n]);
+}
+
+typedef struct {
+    sandbox_t *sb;
+    const strlist *own;  /* the agent's writable directories: their sockets stay */
+    const char *keep;    /* the test display's socket */
+    int budget;          /* directory entries left to look at */
+} hide_ctx;
+
+static void hide_sockets(hide_ctx *h, const char *dir, int depth, int sensitive, int top_tmp)
+{
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) && h->budget-- > 0) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char *p = path_join(dir, e->d_name);
+        struct stat st;
+        int skip = lstat(p, &st) < 0 || !strcmp(p, "/run/user");
+        for (size_t i = 0; !skip && h->own && i < h->own->n; i++)
+            if (strcmp(h->own->v[i], "/tmp") && under(p, h->own->v[i])) skip = 1;
+        if (!skip && S_ISSOCK(st.st_mode)) {
+            int mine = !sensitive && st.st_ctime >= t_start; /* made during this session */
+            if (!mine && !(h->keep && !strcmp(p, h->keep))) {
+                char *dst = xasprintf("/new%s", p);
+                op_add(h->sb, OP_HIDE, "/old/dev/null", dst);
+                free(dst);
+            }
+        } else if (!skip && S_ISDIR(st.st_mode) && depth > 0) {
+            hide_sockets(h, p, depth - 1, sensitive || (top_tmp && sensitive_tmp(e->d_name)), 0);
+        }
+        free(p);
+    }
+    closedir(d);
 }
 
 static int by_length(const void *a, const void *b)
@@ -133,6 +203,18 @@ sandbox_t *sandbox_new(const strlist *rw, const strlist *ro)
     free(sorted);
     free(isrw);
     sl_free(&all);
+    /* the host's sockets in /tmp and /run: hidden (after the binds above,
+     * so that they cover the right files) */
+    char *disp = NULL, *xa = NULL, *keep = NULL;
+    if (display_env(&disp, &xa) && disp[0] == ':') keep = xasprintf("/tmp/.X11-unix/X%s", disp + 1);
+    free(disp);
+    free(xa);
+    hide_ctx h = {sb, rw, keep, 20000};
+    hide_sockets(&h, "/tmp", 4, 0, 1);
+    hide_sockets(&h, "/run", 4, 1, 0);
+    free(keep);
+    /* pseudo-terminals of its own: none of the user's terminals */
+    op_add(sb, OP_DEVPTS, NULL, "/new/dev/pts");
     return sb;
 }
 
@@ -220,6 +302,20 @@ int sandbox_enter(const void *arg)
         case OP_TMPFS:
             if (mount("tmpfs", o->dst, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") < 0) return errno;
             break;
+        case OP_HIDE:
+            /* a socket that vanished since the parent looked is fine */
+            if (mount(o->src, o->dst, NULL, MS_BIND, NULL) < 0 && errno != ENOENT) return errno;
+            break;
+        case OP_DEVPTS:
+            /* a fresh instance; where the kernel refuses, the user's stay
+             * reachable only as files (TIOCSTI needs the controlling tty,
+             * and commands run without one) */
+            if (mount("devpts", o->dst, "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") == 0) {
+                char ptmx[64];
+                snprintf(ptmx, sizeof(ptmx), "%s/ptmx", o->dst);
+                mount(ptmx, "/new/dev/ptmx", NULL, MS_BIND, NULL);
+            }
+            break;
         default:
             /* a directory that vanished since the parent looked: skipped */
             if (mount(o->src, o->dst, NULL, MS_BIND | MS_REC, NULL) < 0) {
@@ -237,33 +333,54 @@ int sandbox_enter(const void *arg)
     if (chdir("/") < 0) return errno;
     /* no setuid programs (sudo) inside */
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return errno;
+    /* no abstract sockets outside the sandbox (the X server's @/tmp/.X11-unix,
+     * D-Bus): Landlock scoping, Linux 6.12+; skipped where missing */
+#if defined(SYS_landlock_create_ruleset) && defined(SYS_landlock_restrict_self)
+    long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, 1UL /* LANDLOCK_CREATE_RULESET_VERSION */);
+    if (abi >= 6) {
+        struct {
+            unsigned long long handled_access_fs, handled_access_net, scoped;
+        } attr = {0, 0, 1ULL /* LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET */};
+        long fd = syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0UL);
+        if (fd >= 0) {
+            syscall(SYS_landlock_restrict_self, (int)fd, 0UL);
+            close((int)fd);
+        }
+    }
+#endif
     return 0;
+}
+
+static int sb_ok;
+static char sb_msg[160];
+
+/* once, in a child: whether the namespaces work here */
+static void sandbox_test(void)
+{
+    strlist none;
+    sl_init(&none);
+    sandbox_t *sb = sandbox_new(&none, &none);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int e = sandbox_enter(sb);
+        /* inside, a home directory must be gone and /usr read-only */
+        if (!e && access("/usr", R_OK) != 0) e = ENOENT;
+        _exit(e > 255 ? 255 : e);
+    }
+    int st = 0;
+    if (pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) sb_ok = 1;
+    else if (pid > 0 && WIFEXITED(st))
+        snprintf(sb_msg, sizeof(sb_msg), "user and mount namespaces do not work here (%s)", strerror(WEXITSTATUS(st)));
+    else
+        snprintf(sb_msg, sizeof(sb_msg), "user and mount namespaces could not be tested");
+    sandbox_free(sb);
 }
 
 int sandbox_available(const char **why)
 {
-    static int tested, ok;
-    static char msg[160];
-    if (!tested) {
-        tested = 1;
-        strlist none;
-        sl_init(&none);
-        sandbox_t *sb = sandbox_new(&none, &none);
-        pid_t pid = fork();
-        if (pid == 0) {
-            int e = sandbox_enter(sb);
-            /* inside, a home directory must be gone and /usr read-only */
-            if (!e && access("/usr", R_OK) != 0) e = ENOENT;
-            _exit(e > 255 ? 255 : e);
-        }
-        int st = 0;
-        if (pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) ok = 1;
-        else if (pid > 0 && WIFEXITED(st))
-            snprintf(msg, sizeof(msg), "user and mount namespaces do not work here (%s)", strerror(WEXITSTATUS(st)));
-        else
-            snprintf(msg, sizeof(msg), "user and mount namespaces could not be tested");
-        sandbox_free(sb);
-    }
-    if (why) *why = ok ? NULL : msg;
-    return ok;
+    /* agents may ask at the same time: the others wait for the one test */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, sandbox_test);
+    if (why) *why = sb_ok ? NULL : sb_msg;
+    return sb_ok;
 }

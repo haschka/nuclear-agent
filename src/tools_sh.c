@@ -86,6 +86,19 @@ static int is_assignment(const char *w)
     return 0;
 }
 
+/* an assignment that cannot make a later program run something else:
+ * PATH, LD_PRELOAD, LESSOPEN, PAGER, GIT_*, BASH_ENV ... can */
+static int harmless_assignment(const char *w)
+{
+    static const char *const ok[] = {"LANG", "LANGUAGE", "TZ", "TERM", "COLUMNS", "LINES", "NO_COLOR",
+                                     "CLICOLOR", "FORCE_COLOR", NULL};
+    size_t n = strcspn(w, "=");
+    if (n > 3 && !strncmp(w, "LC_", 3)) return 1;
+    for (int i = 0; ok[i]; i++)
+        if (strlen(ok[i]) == n && !strncmp(w, ok[i], n)) return 1;
+    return 0;
+}
+
 static int word_in(const char *w, const char *const *set)
 {
     for (int i = 0; set[i]; i++)
@@ -127,20 +140,39 @@ static int seg_safe_words(const strlist *w)
         "true",  "cd",       "type",    "nproc",    "hostname", "less",   "more",   "column",
         "md5sum", "sha1sum", "sha256sum", "test",   "[",        NULL};
     size_t i = 0;
-    while (i < w->n && is_assignment(w->v[i])) i++;
-    if (i >= w->n) return 1; /* only assignments: harmless */
+    for (; i < w->n && is_assignment(w->v[i]); i++)
+        if (!harmless_assignment(w->v[i])) return 0;
+    if (i >= w->n) return 1; /* only harmless assignments */
     const char *cmd = w->v[i];
     const char *base = path_base(cmd);
+    if (!strcmp(base, "rg")) {
+        /* --pre runs a program on every file */
+        for (size_t k = i + 1; k < w->n; k++)
+            if (str_starts(w->v[k], "--pre") && !str_starts(w->v[k], "--pre-glob")) return 0;
+        return 1;
+    }
+    if (!strcmp(base, "file")) {
+        for (size_t k = i + 1; k < w->n; k++)
+            if (!strcmp(w->v[k], "-C") || !strcmp(w->v[k], "--compile")) return 0;
+        return 1;
+    }
     if (word_in(base, simple)) return 1;
     if (!strcmp(base, "env")) {
-        /* env runs its arguments as a command unless they are assignments */
-        for (size_t k = i + 1; k < w->n; k++)
-            if (!is_assignment(w->v[k]) && w->v[k][0] != '-') return 0;
+        /* env runs its arguments as a command unless they are assignments;
+         * -S runs a whole command line */
+        for (size_t k = i + 1; k < w->n; k++) {
+            const char *a = w->v[k];
+            if (!strcmp(a, "-S") || str_starts(a, "--split-string") || (a[0] == '-' && a[1] != '-' && strchr(a, 'S')))
+                return 0;
+            if (is_assignment(a) ? !harmless_assignment(a) : a[0] != '-') return 0;
+        }
         return 1;
     }
     if (!strcmp(base, "sort") || !strcmp(base, "tree")) {
         for (size_t k = i + 1; k < w->n; k++)
-            if (!strcmp(w->v[k], "-o") || str_starts(w->v[k], "--output")) return 0;
+            if (!strcmp(w->v[k], "-o") || str_starts(w->v[k], "--output") ||
+                str_starts(w->v[k], "--compress-program"))
+                return 0;
         return 1;
     }
     if (!strcmp(base, "find")) {
@@ -160,9 +192,13 @@ static int seg_safe_words(const strlist *w)
     }
     if (!strcmp(base, "git")) {
         size_t k = i + 1;
-        /* git -C dir / --no-pager before the subcommand */
+        /* git -C dir / --no-pager before the subcommand; -c, --config-env and
+         * --exec-path can make any subcommand run a program (core.pager,
+         * core.fsmonitor, ...) */
         while (k < w->n && w->v[k][0] == '-') {
-            if (!strcmp(w->v[k], "-C") || !strcmp(w->v[k], "-c")) k++;
+            const char *o = w->v[k];
+            if (!strcmp(o, "-c") || str_starts(o, "--config-env") || str_starts(o, "--exec-path")) return 0;
+            if (!strcmp(o, "-C")) k++;
             k++;
         }
         if (k >= w->n) return 1;
@@ -171,8 +207,12 @@ static int seg_safe_words(const strlist *w)
                                          "rev-parse", "ls-files", "describe", "shortlog",
                                          "grep", NULL};
         if (word_in(sub, ro)) {
-            for (size_t j = k + 1; j < w->n; j++)
-                if (str_starts(w->v[j], "--output")) return 0;
+            for (size_t j = k + 1; j < w->n; j++) {
+                const char *a = w->v[j];
+                if (str_starts(a, "--output") || str_starts(a, "--ext-diff") ||
+                    str_starts(a, "--open-files-in-pager") || (!strcmp(sub, "grep") && str_starts(a, "-O")))
+                    return 0;
+            }
             return 1;
         }
         if (!strcmp(sub, "branch")) {
@@ -760,7 +800,7 @@ static int start_job(toolctx_t *c, const char *cmd, const sandbox_t *sb)
         return -1;
     }
     if (pid == 0) {
-        setpgid(0, 0);
+        proc_detach_tty();
         signal(SIGPIPE, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
@@ -828,6 +868,17 @@ static void adopt_job(toolctx_t *c, const char *cmd, proc_result *r, const char 
 
 /* the job named by the arguments: its index, -1 if unknown, -2 if none was
  * named (under jobs_mu) */
+/* may agent a see and stop job i? its own, and those of its subagents
+ * (the main agent is everyone's ancestor). jobs_mu held. */
+static int job_mine(const agent_t *a, int i)
+{
+    const agent_t *o = jobs[i].owner;
+    if (!a || !o) return 1;
+    for (; o; o = o->parent)
+        if (o == a) return 1;
+    return 0;
+}
+
 static int job_find(json_object *args)
 {
     static const char *const k[] = {"job_id", "id", "job", "shell_id", "bash_id", NULL};
@@ -888,6 +939,7 @@ static int job_list_run(toolctx_t *c)
     pthread_mutex_lock(&jobs_mu);
     for (int i = 0; i < njobs; i++) {
         job_t *j = &jobs[i];
+        if (!job_mine(c->agent, i)) continue;
         char d[32];
         job_fmt_dur(d, sizeof(d), (j->exited ? j->t1 : t) - j->t0);
         char *cmd = job_cmd_line(j->cmd, 100);
@@ -961,6 +1013,13 @@ static int job_output_run(toolctx_t *c, json_object *args, tool_t *t)
         if (have_re) regfree(&re);
         tool_err(c, "unknown job id%s%s", known.len ? "; known jobs: " : " (no jobs started)", sb_str(&known));
         sb_free(&known);
+        return -1;
+    }
+    if (!job_mine(c->agent, i)) {
+        int id = jobs[i].id;
+        pthread_mutex_unlock(&jobs_mu);
+        if (have_re) regfree(&re);
+        tool_err(c, "job_%d belongs to another agent", id);
         return -1;
     }
     char *path = xstrdup(jobs[i].path);
@@ -1051,6 +1110,12 @@ static int job_kill_run(toolctx_t *c, json_object *args, tool_t *t)
     (void)t;
     pthread_mutex_lock(&jobs_mu);
     int i = job_find(args);
+    if (i >= 0 && !job_mine(c->agent, i)) {
+        int id = jobs[i].id;
+        pthread_mutex_unlock(&jobs_mu);
+        tool_err(c, "job_%d belongs to another agent: you may stop only your own jobs", id);
+        return -1;
+    }
     int id = i >= 0 ? jobs[i].id : -1, code = i >= 0 ? jobs[i].code : 0;
     pthread_mutex_unlock(&jobs_mu);
     int r = id < 0 ? -1 : job_stop(id, 1, 2000);

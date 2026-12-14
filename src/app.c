@@ -94,6 +94,12 @@ static struct {
     long long esc_ms;
     perm_req_t *perm_shown;
     int perm_top;
+    /* the dialog on screen, since when, and whether the user was typing
+     * then: keys typed into the composer must not answer a dialog that
+     * appeared under them (y, a, RET, Y would allow or switch yolo on) */
+    perm_req_t *perm_seen;
+    long long perm_shown_ms, last_key_ms;
+    int perm_typing;
     int dirty;
 } S;
 
@@ -519,7 +525,7 @@ static const char *const hints_idle[] = {"F1", "help", "RET", "send", "M-RET", "
 static const char *const hints_busy[] = {"F1", "help", "C-g", "cancel", "RET", "message",
                                           "C-x o", "agents", "C-t", "thinking", NULL};
 
-/* the top bar. What it shows, by importance: the state, YOLO or META-YOLO
+/* the top bar. What it shows, by importance: the state, UNCONFINED and YOLO
  * and the active mode always; then, while there is room, the context use,
  * the ensemble or team status, the full name, every mode tab, the
  * endpoint and the model. Down to 80 columns it stays one readable line. */
@@ -546,8 +552,10 @@ static void draw_topbar(void)
         default: pill = "BUSY", ps = C_PILL_INFO; break;
         }
     } else if (A.main && A.main->state == AS_ERROR) pill = "ERROR", ps = C_PILL_BAD;
-    /* meta-yolo: no confinement, nothing asks */
-    const char *yolo = CF.unconfined ? "META-YOLO" : A.yolo ? "YOLO" : NULL;
+    /* both, independently: unconfined (no sandbox, no access limits) and
+     * yolo (nothing asks) */
+    const char *unconf = CF.unconfined ? "UNCONFINED" : NULL;
+    const char *yolo = A.yolo ? "YOLO" : NULL;
 
     /* the context use, long and short */
     char *ctx_l = NULL, *ctx_s = NULL;
@@ -568,11 +576,12 @@ static void draw_topbar(void)
 
     /* the widths; avail leaves a column at each end */
     int pill_w = u8_width(pill) + 2, yolo_w = yolo ? u8_width(yolo) + 2 + 1 : 0;
+    int unconf_w = unconf ? u8_width(unconf) + 2 + 1 : 0;
     int act_w = 1 + u8_width(tabs[A.mode]);
     int tabs_w = 0;
     for (int i = 0; i < MODE__COUNT; i++) tabs_w += 1 + u8_width(tabs[i]);
     int avail = w - 1;
-    int used = 4 /* " na " */ + act_w + 2 + pill_w + yolo_w;
+    int used = 4 /* " na " */ + act_w + 2 + pill_w + yolo_w + unconf_w;
     int brand_full = 0, all_tabs = 0, ctx_mode = 0, os_w = 0, ep_w = 0;
     /* the upgrades in the order of importance */
     if (ctx_s && used + u8_width(ctx_s) + 2 <= avail) ctx_mode = 1, used += u8_width(ctx_s) + 2;
@@ -629,6 +638,10 @@ static void draw_topbar(void)
         rx -= yolo_w;
         put_pill(0, rx, yolo_w - 1, C_PILL_BAD, yolo);
     }
+    if (unconf) {
+        rx -= unconf_w;
+        put_pill(0, rx, unconf_w - 1, C_PILL_BAD, unconf);
+    }
     free(os);
     free(ctx_l);
     free(ctx_s);
@@ -672,6 +685,26 @@ static int side_heading(int y, int x, int w, const char *t, const char *count)
     int c = put_str(y, x + 1, w - 1, sty(C_LABEL) | A_BOLD, t);
     if (count) put_str(y, x + 2 + c, w - c - 2, sty(C_ACCENT), count);
     return 1;
+}
+
+/* the agents in the side pane's order: each one followed by its
+ * subagents (two levels), as M-1..M-9 and C-x o count them */
+static int side_order(agent_t **out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < A.nagents && n < max; i++) {
+        agent_t *a = A.agents[i];
+        if (a->parent) continue;
+        out[n++] = a;
+        for (int k = 0; k < A.nagents && n < max; k++) {
+            agent_t *c = A.agents[k];
+            if (c->parent != a) continue;
+            out[n++] = c;
+            for (int j = 0; j < A.nagents && n < max; j++)
+                if (A.agents[j]->parent == c) out[n++] = A.agents[j];
+        }
+    }
+    return n;
 }
 
 /* the side pane's agent at screen row y (for clicks) */
@@ -1086,7 +1119,10 @@ static void draw_conversation(int y, int x, int h, int w)
         put_str(y + h / 2 - 1, x + (w - u8_width(t1)) / 2, w, sty(C_ACCENT), t1);
         put_str(y + h / 2, x + (w - u8_width(t2)) / 2, w, sty(C_DIM), t2);
         char *pp = path_pretty(NULL, A.cwd);
-        put_str(y + h / 2 + 1, x + (w - u8_width(pp)) / 2, w, sty(C_DIM), pp);
+        int pw = u8_width(pp);
+        /* a path wider than the pane: from its left edge, cut */
+        if (pw >= w) put_str_ell(y + h / 2 + 1, x, w, sty(C_DIM), pp);
+        else put_str(y + h / 2 + 1, x + (w - pw) / 2, w - (w - pw) / 2, sty(C_DIM), pp);
         free(pp);
         free(t2);
     }
@@ -1095,6 +1131,11 @@ static void draw_conversation(int y, int x, int h, int w)
 /* the permission / question dialog */
 static void draw_perm(perm_req_t *r)
 {
+    if (r != S.perm_seen) {
+        S.perm_seen = r;
+        S.perm_shown_ms = now_ms();
+        S.perm_typing = S.perm_shown_ms - S.last_key_ms < 1000;
+    }
     int w = COLS - 8 < 100 ? COLS - 8 : 100;
     if (w < 30) w = COLS - 2;
     int maxh = LINES - 4;
@@ -1114,41 +1155,73 @@ static void draw_perm(perm_req_t *r)
     rl_init(&sum);
     text_render(r->summary ? r->summary : "", w - 4, r->is_question ? C_NORMAL : C_TOOL_ARG, r->is_question ? 0 : FX_BOLD, &sum);
     int nopt = (int)r->options.n;
-    int body = sum.n + (det.n ? det.n + 1 : 0) + (nopt ? nopt + 1 : 0);
+    int q = r->is_question;
+    /* rows that always show: the options, and a question's answer line */
+    int tail = (nopt ? nopt + 1 : 0) + (q ? 2 : 0);
+    int body = sum.n + (det.n ? det.n + 1 : 0) + tail;
     int h = body + 4;
     if (h > maxh) h = maxh;
     int y = (LINES - h) / 2, x = (COLS - w) / 2;
     for (int i = 0; i < h; i++) fill(y + i, x, w, sty(C_NORMAL));
     box_u(y, x, h, w, sty(C_ACCENT));
-    char *title = r->is_question ? xasprintf("Question from %s", r->agent->name)
-                                 : xasprintf("Allow %s?  (%s)", r->tool, r->agent->name);
+    char *title = q ? xasprintf("Question from %s", r->agent->name)
+                    : xasprintf("Allow %s?  (%s)", r->tool, r->agent->name);
     edge_text(y, x + 2, w - 4, sty(C_TITLE_FOCUS), title);
     free(title);
     int yy = y + 1, inner = h - 3;
-    /* the summary and options stay, the detail scrolls */
-    int fixed = sum.n + (nopt ? nopt + 1 : 0);
-    int room = inner - fixed - (det.n ? 1 : 0);
+    /* the options and the answer line stay; the summary gets what is left
+     * (a question's text scrolls with PgUp PgDn), then the detail scrolls */
+    int sum_rows = inner - tail - (det.n ? 2 : 0);
+    if (sum_rows < 1) sum_rows = 1;
+    if (sum_rows > sum.n) sum_rows = sum.n;
+    int sum_top = 0;
+    if (q && sum.n > sum_rows) {
+        if (S.perm_top > sum.n - sum_rows) S.perm_top = sum.n - sum_rows;
+        if (S.perm_top < 0) S.perm_top = 0;
+        sum_top = S.perm_top;
+        draw_scroll_edge(yy, x + w - 1, sum_rows, sum_top, sum.n);
+    }
+    for (int i = 0; i < sum_rows; i++) draw_rline(yy++, x + 2, w - 4, &sum.v[sum_top + i]);
+    int room = inner - sum_rows - tail - (det.n ? 1 : 0);
     if (room < 0) room = 0;
-    for (int i = 0; i < sum.n && yy < y + h - 2; i++) draw_rline(yy++, x + 2, w - 4, &sum.v[i]);
     if (det.n && room > 0) {
         yy++;
         if (S.perm_top > det.n - room) S.perm_top = det.n - room;
         if (S.perm_top < 0) S.perm_top = 0;
         for (int i = 0; i < room && S.perm_top + i < det.n; i++) draw_rline(yy++, x + 2, w - 4, &det.v[S.perm_top + i]);
-        if (det.n > room) draw_scroll_edge(y + 2 + sum.n, x + w - 1, room, S.perm_top, det.n);
+        if (det.n > room) draw_scroll_edge(y + 2 + sum_rows, x + w - 1, room, S.perm_top, det.n);
     }
     if (nopt) {
         yy++;
-        for (int i = 0; i < nopt && yy < y + h - 1; i++) {
+        for (int i = 0; i < nopt && yy < y + h - 2; i++) {
             char k[16];
             snprintf(k, sizeof(k), "%d", i + 1);
             int c = put_str(yy, x + 2, 3, sty(C_HINT_KEY), k);
             put_str_ell(yy++, x + 3 + c, w - 6 - c, sty(C_NORMAL), r->options.v[i]);
         }
     }
+    if (q && yy + 1 < y + h - 2) {
+        /* what the user types (the composer is under the dialog) */
+        yy++;
+        int c = put_str(yy, x + 2, 2, sty(C_ACCENT), "> ");
+        int avail = w - 4 - c - 1;
+        const char *t = sb_str(&S.in);
+        int tw = u8_width(t);
+        const char *show = t;
+        while (tw > avail && *show) {
+            size_t l = u8_len(show);
+            tw -= u8_width_n(show, l);
+            show += l;
+        }
+        int used = put_str(yy, x + 2 + c, avail, sty(C_NORMAL), show);
+        put_str(yy, x + 2 + c + used, 1, sty(C_SELECTION), " ");
+    }
     static const char *const hp[] = {"y", "allow", "a", "always", "n", "deny", "e", "deny and say why", "Y", "yolo", NULL};
+    static const char *const hf[] = {"y", "allow once", "n", "deny", "e", "deny and say why", NULL};
     static const char *const hq[] = {"RET", "answer", "1-9", "pick", "C-g", "skip", NULL};
-    const char *const *hk = r->is_question ? hq : hp;
+    const char *const *hk = r->is_question ? hq : r->force ? hf : hp;
+    static const char *const hg[] = {"", "keys go to your input until you pause", NULL};
+    if (S.perm_typing || now_ms() - S.perm_shown_ms < 600) hk = hg;
     int hw = hints_width(hk);
     put_hints(y + h - 2, x + 2, w - 4, hk);
     if (!r->is_question && r->pattern && hw + 12 < w - 4) {
@@ -1251,15 +1324,17 @@ static void draw_minibuffer(int y, int *cy, int *cx)
     int x = 1 + put_str(y, 1, COLS - 2, sty(C_PROMPT), MB.prompt);
     x += put_str(y, x, 1, sty(C_NORMAL), " ");
     const char *t = sb_str(&MB.text);
-    int tw = u8_width(t);
+    size_t cur = MB.cur <= MB.text.len ? MB.cur : MB.text.len;
+    int avail = COLS - x - 2;
+    if (avail < 1) avail = 1;
+    /* scrolled only as far as the cursor needs: typing at the end shows
+     * the tail, C-a the start */
     const char *shown = t;
-    while (tw > COLS - x - 2 && *shown) {
+    while (*shown && (size_t)(shown - t) < cur && u8_width_n(shown, cur - (size_t)(shown - t)) > avail)
         shown += u8_len(shown);
-        tw = u8_width(shown);
-    }
     put_str(y, x, COLS - x - 1, sty(C_NORMAL), shown);
     *cy = y;
-    *cx = x + u8_width_n(shown, MB.cur - (size_t)(shown - t) <= MB.text.len ? MB.cur - (size_t)(shown - t) : 0);
+    *cx = x + u8_width_n(shown, cur - (size_t)(shown - t));
     /* candidates above */
     int nc = (int)MB.cands.n;
     if (nc) {
@@ -1562,6 +1637,7 @@ static int menu_ex(const char *title, char **items, int n, int *selp, int *toggl
     } while (0)
     for (;;) {
         draw();
+        curs_set(0); /* a dialog on top: no cursor in the composer below */
         int w = 0;
         for (int i = 0; i < n; i++) w = NA_MAX(w, u8_width(items[i]));
         w += toggles ? 10 : 6;
@@ -2039,11 +2115,11 @@ static int edit_endpoint(endpoint_t *e, int is_new)
     /* runtime fields stay; the configuration is the edited one */
     t.busy = e->busy;
     t.waiting = e->waiting;
+    t.waiting_prio = e->waiting_prio;
     t.busy_ms = e->busy_ms;
     t.busy_t = e->busy_t;
     t.removed = 0;
-    free(e->detected_model);
-    free(e->probe_err);
+    /* e's old strings stay alive: agents may be reading them right now */
     *e = t;
     app_unlock();
     if (renamed) {
@@ -2857,7 +2933,7 @@ static int edit_general(void)
         {"Compact at", FT_DBL, &compact, NULL, "(share of the context, 0.85; 0: never)"},
         {"Tool output max", FT_INT, &tool_out, NULL, "(characters to the model, at least 2000)"},
         {"Yolo", FT_BOOL, &yolo, NULL, NULL},
-        {"Unconfined (meta-yolo)", FT_BOOL, &unconf, NULL, NULL},
+        {"Unconfined (this run)", FT_BOOL, &unconf, NULL, NULL},
         {"Allowed tools", FT_STR, &allowed, NULL, "(run without asking: view 'bash:git status*' ...)"},
         {"Disabled tools", FT_STR, &disabled, NULL, "(never offered: globs)"},
         {"Readable outside project", FT_STR, &acr, NULL, "(directories the models may read besides the project and /tmp)"},
@@ -2903,25 +2979,31 @@ static int edit_general(void)
             CF.compact_at = compact;
             conf_mark_changed("compact_at");
         }
-        if (yolo != A.yolo) {
-            A.yolo = CF.yolo = yolo;
-            conf_mark_changed("permissions.yolo");
-        }
+        /* yolo and unconfined: for this run only, never saved */
+        if (yolo != A.yolo) A.yolo = CF.yolo = yolo;
         if (unconf != CF.unconfined) {
             int ok = 1;
             if (unconf) {
                 /* drawn without the lock: the question waits for a key */
                 app_unlock();
                 char *yn[] = {"Keep the models confined", "Unconfined: this machine is a sandbox"};
-                ok = menu("Unconfined lets the models read and change ALL your files and nothing asks, "
-                          "not even for directories. Only for a sandboxed VM.",
+                ok = menu("Only for a sandboxed VM: unconfined lets the models read and change ALL "
+                          "your files, without a sandbox",
                           yn, 2, 0, NULL, NULL) == 1;
                 app_lock();
             }
             if (ok) {
                 CF.unconfined = unconf;
-                if (unconf) A.yolo = CF.yolo = 1;
-                conf_mark_changed("unconfined");
+                /* the agents' system prompts describe their access: tell them */
+                for (int i = 0; i < A.nagents; i++)
+                    if (A.agents[i] == A.main || A.agents[i]->running)
+                        agent_inbox(A.agents[i],
+                                    unconf ? "The user switched unconfined mode on: you can now read and change "
+                                             "files anywhere the user's account can, and shell commands run "
+                                             "without a sandbox. Stay within what the task needs."
+                                           : "The user switched unconfined mode off: you can again read and "
+                                             "change files only in the working directory and in /tmp, and "
+                                             "shell commands run in the sandbox.");
             }
         }
         /* the old strings may be read elsewhere: kept */
@@ -3002,11 +3084,11 @@ static void cmd_settings(void)
         items[n] = xstrdup("+ Add an endpoint");
         map[n++] = -1;
         if (CF.max_steps > 0)
-            items[n] = xasprintf("  General: start in %s mode, at most %d model calls per turn%s", mode_name(CF.mode),
-                                 CF.max_steps, CF.unconfined ? ", UNCONFINED" : A.yolo ? ", yolo" : "");
+            items[n] = xasprintf("  General: start in %s mode, at most %d model calls per turn%s%s", mode_name(CF.mode),
+                                 CF.max_steps, CF.unconfined ? ", UNCONFINED" : "", A.yolo ? ", yolo" : "");
         else
-            items[n] = xasprintf("  General: start in %s mode, no limit on model calls per turn%s", mode_name(CF.mode),
-                                 CF.unconfined ? ", UNCONFINED" : A.yolo ? ", yolo" : "");
+            items[n] = xasprintf("  General: start in %s mode, no limit on model calls per turn%s%s", mode_name(CF.mode),
+                                 CF.unconfined ? ", UNCONFINED" : "", A.yolo ? ", yolo" : "");
         map[n++] = -6;
         items[n] = xasprintf("  Ensemble team: %zu workers, judge %s%s", CF.ensemble.workers.n,
                              CF.ensemble.judge ? CF.ensemble.judge : "default", CF.ensemble.live ? ", live" : "");
@@ -3410,6 +3492,7 @@ static void view_job_output(int id)
         int nl = (int)lines.n;
 
         draw();
+        curs_set(0);
         int w = COLS - 4, h = LINES - 2;
         int y = 1, x = 2, rows = h - 4;
         if (rows < 1) rows = 1;
@@ -3539,6 +3622,7 @@ static void view_text(const char *title, const char *text)
     int top = 0;
     for (;;) {
         draw();
+        curs_set(0);
         int w = COLS - 4, h = LINES - 2;
         int y = 1, x = 2, rows = h - 4;
         if (rows < 1) rows = 1;
@@ -3768,11 +3852,13 @@ static void run_command(const char *c)
         app_lock();
         A.yolo = !A.yolo;
         app_unlock();
-        if (CF.unconfined && !A.yolo)
-            message(1, "Tools ask for permission again; still UNCONFINED (F3, General, to confine the models)");
+        if (A.yolo)
+            message(1, CF.unconfined ? "YOLO: tools run without asking (and UNCONFINED: no sandbox)"
+                                     : "YOLO: tools run without asking (directories outside the project still ask)");
         else
-            message(A.yolo, A.yolo ? "YOLO: tools run without asking (directories outside the project still ask)"
-                                   : "Tools ask for permission again");
+            message(0, CF.unconfined ? "Tools ask for permission again; still UNCONFINED (F3, General, to confine "
+                                       "the models)"
+                                     : "Tools ask for permission again");
     } else if (!strcmp(c, "tools")) cmd_tools();
     else if (!strcmp(c, "attach-image") || !strcmp(c, "image")) cmd_attach();
     else if (!strcmp(c, "compact")) {
@@ -4272,8 +4358,10 @@ static int composer_key(int k)
         if (S.cur < S.in.len) S.cur += u8_len(S.in.s + S.cur);
         break;
     case KMETA | 'b':
+    case KCTRL_LEFT:
     case KMETA | KEY_LEFT: S.cur = word_back(S.cur); break;
     case KMETA | 'f':
+    case KCTRL_RIGHT:
     case KMETA | KEY_RIGHT: S.cur = word_fwd(S.cur); break;
     case KEY_UP:
     case CTRL('p'):
@@ -4283,8 +4371,10 @@ static int composer_key(int k)
     case CTRL('n'):
         if (!in_vertical(1)) history(1);
         break;
-    case KMETA | 'p': history(-1); break;
-    case KMETA | 'n': history(1); break;
+    case KMETA | 'p':
+    case KCTRL_UP: history(-1); break;
+    case KMETA | 'n':
+    case KCTRL_DOWN: history(1); break;
     case 127:
     case CTRL('h'):
     case KEY_BACKSPACE:
@@ -4433,7 +4523,16 @@ static int composer_key(int k)
         const char *p = ui_paste_text();
         if (!maybe_attach_paste(p)) {
             undo_push();
-            in_insert(p, strlen(p));
+            /* tabs as spaces: the composer's rows, its drawing and the
+             * cursor would each count a tab differently */
+            strbuf e;
+            sb_init(&e);
+            for (const char *q = p; *q; q++) {
+                if (*q == '\t') sb_add(&e, "    ");
+                else sb_addc(&e, *q);
+            }
+            in_insert(sb_str(&e), e.len);
+            sb_free(&e);
         }
         break;
     }
@@ -4672,6 +4771,16 @@ static void perm_key(perm_req_t *r, int k)
             perm_answer(r, 0, 0, NULL);
             return;
         }
+        /* a long question scrolls; C-o (the same code as C-/, undo) does nothing here */
+        if (k == KEY_NPAGE || k == CTRL('v')) {
+            S.perm_top += 5;
+            return;
+        }
+        if (k == KEY_PPAGE || k == (KMETA | 'v')) {
+            S.perm_top -= 5;
+            return;
+        }
+        if (k == CTRL('o')) return;
         composer_key(k);
         return;
     }
@@ -4691,15 +4800,21 @@ static void perm_key(perm_req_t *r, int k)
         break;
     }
     case 'Y':
+        if (r->force) {
+            /* an unconfined command: it asks every time, yolo or not */
+            message(1, "This command runs without a sandbox: it asks every time (y allows it once)");
+            break;
+        }
         app_lock();
         A.yolo = 1;
         app_unlock();
         perm_answer(r, 1, 0, NULL);
-        /* answer everything else that is waiting */
+        /* answer everything else that is waiting, except questions and the
+         * requests that always ask */
         for (;;) {
             app_lock();
             perm_req_t *n = A.perms;
-            while (n && n->is_question) n = n->next;
+            while (n && (n->is_question || n->force)) n = n->next;
             app_unlock();
             if (!n) break;
             perm_answer(n, 1, 0, NULL);
@@ -4726,6 +4841,17 @@ static void cancel_turn(void)
     if (!A.busy) return;
     orch_cancel();
     message(0, "Cancelling");
+}
+
+/* keys go to the composer, not to the dialog: it is new, or it appeared
+ * while the user was typing and they have not paused since */
+static int perm_grace(perm_req_t *pr, long long t)
+{
+    if (pr != S.perm_seen) return 1; /* not drawn yet */
+    if (t - S.perm_shown_ms < 600) return 1;
+    if (S.perm_typing && t - S.last_key_ms < 1000) return 1;
+    S.perm_typing = 0;
+    return 0;
 }
 
 static void on_key(int k)
@@ -4757,7 +4883,10 @@ static void on_key(int k)
     app_lock();
     perm_req_t *pr = A.perms;
     app_unlock();
-    if (pr && !cx_prefix) {
+    long long tk = now_ms();
+    int grace = pr && perm_grace(pr, tk);
+    S.last_key_ms = tk;
+    if (pr && !cx_prefix && !grace) {
         if (k == CTRL('q') || k == KEY_F(1)) {
             /* fall through to the global keys */
         } else {
@@ -4767,6 +4896,7 @@ static void on_key(int k)
     }
     if (cx_prefix) {
         cx_prefix = 0;
+        if (!strcmp(S.msg, "C-x-")) S.msg[0] = 0; /* the prefix is complete */
         switch (k) {
         case CTRL('c'): S.quit = 1; break;
         case 'i':
@@ -4809,10 +4939,12 @@ static void on_key(int k)
         case 'o':
         case 'a': {
             app_lock();
-            int i = 0;
-            for (; i < A.nagents; i++)
-                if (A.agents[i] == S.view) break;
-            agent_t *n = A.nagents ? A.agents[(i + 1) % A.nagents] : A.main;
+            agent_t **ord = xcalloc((size_t)A.nagents + 1, sizeof(agent_t *));
+            int no = side_order(ord, A.nagents), i = 0;
+            for (; i < no; i++)
+                if (ord[i] == S.view) break;
+            agent_t *n = no ? ord[(i + 1) % no] : A.main;
+            free(ord);
             app_unlock();
             set_view(n);
             break;
@@ -4914,7 +5046,9 @@ static void on_key(int k)
     if (k >= (KMETA | '1') && k <= (KMETA | '9')) {
         int i = k - (KMETA | '1');
         app_lock();
-        agent_t *a = i < A.nagents ? A.agents[i] : NULL;
+        agent_t *ord[9];
+        int no = side_order(ord, 9);
+        agent_t *a = i < no ? ord[i] : NULL;
         app_unlock();
         if (a) set_view(a);
         return;
@@ -4956,6 +5090,7 @@ int app_run(void)
     long long last_draw = 0;
     int was_busy = 0;
     while (!S.quit && !got_term && !ui_quitting()) {
+        perm_reap();
         long long t = now_ms();
         /* animations need about 12 frames a second while something runs */
         int animate = A.busy || A.perms;

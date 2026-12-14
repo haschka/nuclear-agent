@@ -763,10 +763,10 @@ int llm_probe(endpoint_t *ep)
     }
     sl_free(&hdr);
     app_lock();
-    free(ep->detected_model);
+    /* the old strings stay alive (a small leak per probe): request code
+     * and the UI read them without the lock */
     ep->detected_model = model;
     if (ctx > 0) ep->detected_ctx = (int)ctx;
-    free(ep->probe_err);
     ep->probe_err = err;
     ep->probed = err ? -1 : 1;
     app_unlock();

@@ -78,7 +78,7 @@ nuclear-agent -p "explain src/main.c"    # no interface: print the answer
 nuclear-agent -p -i shot.png "what is wrong in this screenshot?"
 git diff | nuclear-agent -p -            # the prompt from standard input
 nuclear-agent --allow-read ~/notes       # let the models read one more directory
-nuclear-agent --unconfined               # meta-yolo, only inside a sandboxed VM
+nuclear-agent --unconfined               # no confinement, only inside a sandboxed VM
 ```
 
 ## Build
@@ -148,17 +148,19 @@ interface (`F3`, below). A complete example is in
   },
   "web_search": { "url": "https://searx.example.org/" },
   "permissions": {
-    "yolo": false,
     "allowed_tools": ["bash:git status*", "bash:make*"],
     "disabled_tools": ["sourcegraph"]
   },
-  "access": { "read": ["~/notes"], "write": [] },
-  "unconfined": false
+  "access": { "read": ["~/notes"], "write": [] }
 }
 ```
 
-`access` and `unconfined` count only in the global file (or `--config`):
-a project's `.nuclear-agent.json` cannot widen what the models reach.
+`access` and `permissions.allowed_tools` count only in the global file (or
+`--config`): a project's `.nuclear-agent.json` cannot widen what the
+models reach or what runs without asking (its `disabled_tools` still
+count). Yolo and unconfined cannot be set in a configuration file at all:
+only `--yolo`, `--unconfined` (or `--meta-yolo` for both) or the
+interface switch them on, for the current run.
 
 ### The settings pane
 
@@ -175,15 +177,17 @@ opens the settings in the interface:
   deletes one, `t` tests one, `m` makes it the main agent's (the master's
   in the orchestra mode).
 * **General**: start mode, model calls per turn (`max_steps`, 0: no
-  limit), when to compact, tool output size, yolo, unconfined (meta-yolo,
-  confirmed in a dialog), allowed and disabled tools, the directories
+  limit), when to compact, tool output size, yolo and unconfined (for
+  this run only, never saved; unconfined is confirmed in a dialog),
+  allowed and disabled tools, the directories
   outside the project the models may read or change, the trusted
   directories (saved at once), context files, built-in language servers
   (applied at once), skills and their paths, web search (provider,
   SearXNG URL, Brave key), shell, extra system prompt, theme, ASCII, mouse
   (theme, ASCII, mouse and skills after a restart). Only the keys changed
-  here are written on save; the access lists and unconfined always go to
-  the global file.
+  here are written on save; the access lists always go to the global
+  file. Old `yolo` and `unconfined` keys are removed from a file when it
+  is saved.
 * **Ensemble team**: the workers (a count per endpoint, `+` and `-`), the
   judge, isolation, judge mode, rounds, approaches, test command, workers
   when none are listed, check timeout, how often and how many times a
@@ -302,7 +306,14 @@ a note to change the approach.
 The mode is chosen with `"mode"` in the configuration, `-m` on the command
 line, `C-x m` or `/mode` in the interface. It applies to the next message you
 send. All agents of a mode are listed in the side pane; click one (or `C-x
-o`, `M-1`..`M-9`) to watch its conversation, thinking and tool calls live.
+o`, `M-1`..`M-9`, in the order of the side pane) to watch its
+conversation, thinking and tool calls live.
+
+A message typed while a turn runs waits (`C-x Q` or `/queued` lists the
+waiting messages). In the single and the orchestra mode it reaches the
+agent at its next step; in the ensemble and team modes it goes to the
+run's agents at their next step. A message with an attached image waits
+until the run ends.
 
 #### single
 
@@ -493,9 +504,16 @@ Magentic-One and Cognition's experience with parallel coding agents:
 * At most `max_parallel` subagents run at once; 0 (the default) means as
   many as the subagent endpoints have slots, so every slot can work. An
   endpoint serves as many requests at once as its `parallel` setting;
-  more wait for a free slot. `wait` reports the free slots per endpoint,
-  and the master is told to keep every slot busy. A subagent started
-  without an endpoint goes to the one with the most free slots.
+  more wait for a free slot. `wait` reports the free slots per endpoint
+  (counted within `max_parallel`), and the master is told to keep every
+  slot busy. A subagent started without an endpoint goes to the one with
+  the most free slots. The master's own endpoint counts one slot for it.
+* A task named for an endpoint without a free slot moves to one that has
+  one, and the master is told. Subagents waiting for a place under
+  `max_parallel` choose their endpoint when they start; one queued for a
+  busy endpoint before its first request moves to an endpoint that frees
+  up first. An `orchestra.workers` list that names no configured endpoint
+  counts as no list (with a warning).
 * A subagent runs its own agent loop until it answers without a tool call;
   that final report is the result of the `agent` call. Subagents cannot
   start subagents or ask you questions.
@@ -660,6 +678,17 @@ The models can read and change files only in the project directory and in
   `/media`. Your uid stays the same, so files belong to you. Where the
   kernel does not allow these namespaces, every shell command asks first,
   yolo or not.
+* The sandbox also hides the control sockets of programs outside it in
+  `/run` and `/tmp` (docker, tmux, ssh-agent, the X server, D-Bus:
+  `/dev/null` is bound over them); sockets the agent's own commands
+  create in `/tmp` during the session stay usable, and so does the
+  private test display's. Where the kernel supports it (Landlock, 6.12
+  and later) abstract Unix sockets outside the sandbox are blocked too.
+  Commands get their own `/dev/pts` instance and run without a
+  controlling terminal, so they cannot open `/dev/tty` or inject keys
+  into your terminal (TIOCSTI).
+* Isolated workers (the ensemble's and the team's private copies) can
+  change only their copy: the real project is read-only for them.
 * For anything else the model calls `request_access` (it is told to, only
   when you asked for work there). You are always asked, yolo or not: allow
   for the session, allow always (saved in `"access": {"read": [...],
@@ -674,23 +703,35 @@ language servers are not confined: they are programs you configured.
 
 Yolo mode does not change any of this: it stops the questions before
 edits and commands, but a directory outside the project still needs your
-answer. **Unconfined** (meta-yolo) drops the confinement as well: no trust
-question, no access checks, no sandbox, `request_access` grants at once,
-and yolo is on. It is meant for an agent that already runs in a sandboxed
-virtual machine. Start it with `--unconfined` (or `--meta-yolo`), with
-`"unconfined": true` in the global configuration, or switch it on in the
-settings (General, with a confirmation). The top bar then shows
-`UNCONFINED` instead of `YOLO`.
+answer. **Unconfined** drops the confinement instead: no trust question,
+no access limits (the file tools can read and change anything you can),
+no sandbox for shell commands, and `request_access` grants at once. It
+does not switch yolo on: tools still ask unless yolo is on too. It is
+meant for an agent that already runs in a sandboxed virtual machine.
+Start it with `--unconfined` (`--meta-yolo` is `--unconfined` and
+`--yolo` together) or switch it on in the settings (General,
+"Unconfined (this run)", with a confirmation); it is never saved. The
+top bar shows a pill for each that is on: `UNCONFINED`, `YOLO`, or both.
 
 ### Permissions and the filter
 
 Tools that only read run without asking. Everything else asks: allow once
 (`y`), always for this session (`a`, for a pattern like `bash:git commit *`
 or `edit`), deny (`n`), deny and tell the model why (`e`), or switch to yolo
-(`Y`). `C-x y` switches yolo mode; `"yolo": true` in the configuration or
-`--yolo` starts with it. Yolo covers tools inside the project: access to
-other directories still asks (see above, and unconfined for a VM). `allowed_tools` takes the same patterns
-permanently.
+(`Y`: allows the waiting requests too, except those that always ask, such
+as commands that cannot be sandboxed; their dialog offers only `y`, `n`
+and `e`). Keys you were typing when a dialog appears go to the input until
+you pause (about a second); the dialog says so. `C-x y`, `/yolo`, `Y` or
+the settings (General) switch yolo mode for this run; `--yolo` (`-y`)
+starts with it. It is never saved and cannot be set in a configuration
+file. Yolo covers tools inside the project: access to other directories
+still asks (see above, and unconfined for a VM). `allowed_tools` takes the
+same patterns permanently (only from the global file or `--config`).
+
+Shell commands that only read (`ls`, `git status`, `grep`, ...) run
+without asking. They ask when they could run other programs, for example
+`git -c ...`, `rg --pre`, environment assignments like `PATH=...` or
+`LESSOPEN=...`, `sort --compress-program` or `env -S`.
 
 `disabled_tools` is the filter: tools (glob patterns, also for MCP tools
 like `mcp_github_*`) that are never offered to a model. `C-x t` switches
@@ -775,25 +816,29 @@ like any other.
 | `C-d DEL M-d M-DEL C-k C-u C-w` | delete and kill |
 | `C-y M-y`, `C-SPC M-w` | yank, yank-pop, mark, copy region |
 | `C-/` `C-_` | undo |
-| `M-p M-n` (or up/down at the edges) | input history |
+| `C-Left C-Right` | word back / forward |
+| `M-p M-n`, `C-Up C-Down` (or up/down at the edges) | input history |
 | `TAB` | complete `/commands` and `@paths` |
 | `C-g`, `ESC ESC` | cancel the running turn |
 | `PgUp PgDn M-< M->` | scroll the conversation |
-| `C-t` / `C-o` | unfold all thinking / all tool output |
+| `C-t` / `C-o` | fold or unfold all thinking / all tool output |
 | `C-x i` | attach an image (pasting or dropping an image path attaches it too) |
 | `C-x m` / `C-x e` | mode / endpoint |
 | `F3` | settings: endpoints, general, ensemble, orchestra and team mode, MCP and language servers |
 | `/skills`, `/<skill> ...` | list the skills, use one for a request |
-| `C-x o`, `M-1`..`M-9` | view another agent |
+| `C-x o`, `M-1`..`M-9` | view another agent (in the order of the side pane) |
 | `C-x y` | yolo (directories outside the project still ask) |
 | `C-x t` | tools on/off (the filter) |
 | `C-x s` / `C-x n` | sessions / new session |
 | `C-x c` | compact the conversation |
 | `C-x j` | background jobs: list, live output, stop (`k`) |
 | `C-x &` | move the running command to the background |
+| `C-x Q`, `/queued` | the waiting messages: read (`RET`), inject an end-of-run one now (`i`), edit (`e`), delete (`d`) |
+| `C-x q` | take the waiting messages back into the input |
 | `C-x 1` | side pane |
+| `M-PgUp M-PgDn` | scroll the side pane (the mouse wheel over it too) |
 | `M-x` | all commands |
-| `F1` | help, `F2` mouse on/off, `C-l` redraw, `C-x C-c` quit |
+| `F1` | help, `F2` mouse on/off, `C-l` redraw, `C-x C-c` or `C-q` quit |
 
 `SIGTERM` or a closed terminal (`SIGHUP`, a dropped SSH connection) ends
 nuclear-agent cleanly, also with a dialog open; changes in an open
@@ -804,7 +849,8 @@ line), middle click pastes it into the input, right click copies a whole
 message, clicking a tool or thinking header folds it, the wheel scrolls.
 
 Slash commands: `/mode ensemble`, `/model qe`, `/image shot.png`, `/yolo`,
-`/new`, `/sessions`, `/compact`, `/tools`, `/agents`, `/jobs`, `/help`.
+`/new`, `/sessions`, `/compact`, `/tools`, `/agents`, `/jobs`, `/queued`,
+`/help`.
 
 ### Background jobs
 

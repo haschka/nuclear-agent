@@ -168,16 +168,67 @@ typedef struct sjob {
 static sjob_t **sjobs; /* under sub_mu; kept for the session */
 static int nsjobs, sjob_seq;
 
+static int team_gen = 1;
+int orch_team_gen(void) { return team_gen; }
+
+int orch_worker_ep(const endpoint_t *e)
+{
+    if (!e || e->removed) return 0;
+    const strlist *w = &CF.orchestra.workers;
+    if (!w->n) return 1;
+    /* a list that names no live endpoint (typos, all deleted) would leave
+     * the orchestra one subagent at a time on the master's endpoint: it
+     * counts as no list, and the user is told once */
+    int any = 0;
+    for (int i = 0; i < CF.neps && !any; i++)
+        if (!CF.eps[i].removed && sl_has(w, CF.eps[i].name)) any = 1;
+    if (!any) {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            logmsg("orchestra.workers names no configured endpoint: every endpoint takes subagents");
+            if (A.main) agent_note(A.main, 1, "orchestra.workers names no configured endpoint: every endpoint takes "
+                                              "subagents (F3, Teams, to fix it).");
+        }
+        return 1;
+    }
+    return sl_has(w, e->name);
+}
+
 /* the free slots of ep for parent's next background subagent (sub_mu
- * held): its slots less the running subagents on it, less one for the
- * parent's own requests on its endpoint */
-static int ep_free_for(const agent_t *parent, const endpoint_t *ep)
+ * held): its slots less the subagents on it (from their creation on, but
+ * not those waiting for a place among max_parallel: they choose their
+ * endpoint again when they start), less one for the parent's own requests
+ * on its endpoint; skip: a subagent not to count (the one choosing) */
+static int ep_free_ex(const agent_t *parent, const endpoint_t *ep, const agent_t *skip)
 {
     int used = 0;
     for (int i = 0; i < nsjobs; i++)
-        if (!sjobs[i]->done && sjobs[i]->a->ep == ep) used++;
+        if (!sjobs[i]->done && sjobs[i]->a != skip && !sjobs[i]->a->sub_waiting && sjobs[i]->a->ep == ep) used++;
     if (ep == parent->ep) used++;
     return (ep->parallel > 0 ? ep->parallel : 1) - used;
+}
+
+static int ep_free_for(const agent_t *parent, const endpoint_t *ep) { return ep_free_ex(parent, ep, NULL); }
+
+/* subagents that will hold a place among max_parallel: those holding one
+ * and the background ones waiting for one (sub_mu held) */
+static int places_wanted(void)
+{
+    int waiting = 0;
+    for (int i = 0; i < nsjobs; i++)
+        if (!sjobs[i]->done && !sjobs[i]->a->sub_place) waiting++;
+    return sub_running + waiting;
+}
+static int sub_limit(void);
+
+/* the free slots parent can still use: those of the endpoints, but no
+ * more than max_parallel leaves (sub_mu held) */
+static int usable(int total)
+{
+    int room = sub_limit() - places_wanted();
+    if (room < 0) room = 0;
+    return total < room ? total : room;
 }
 
 int orch_free_slots(agent_t *parent, char **names)
@@ -189,32 +240,56 @@ int orch_free_slots(agent_t *parent, char **names)
     for (int i = 0; i < CF.neps; i++) {
         endpoint_t *e = &CF.eps[i];
         if (e->removed) continue;
-        if (CF.orchestra.workers.n && !sl_has(&CF.orchestra.workers, e->name)) continue;
+        if (!orch_worker_ep(e)) continue;
         int fr = ep_free_for(parent, e);
         if (fr <= 0) continue;
         total += fr;
         if (fr > 1) sb_printf(&b, "%s%s: %d", b.len ? ", " : "", e->name, fr);
         else sb_printf(&b, "%s%s", b.len ? ", " : "", e->name);
     }
+    int use = usable(total);
     pthread_mutex_unlock(&sub_mu);
+    if (use < total && use > 0) sb_printf(&b, "; max_parallel lets %d more run now", use);
     if (names) *names = sb_steal(&b);
     else sb_free(&b);
-    return total;
+    return use;
+}
+
+endpoint_t *orch_better_ep(agent_t *a)
+{
+    if (A.mode != MODE_ORCHESTRA || a->kind != AK_SUB || !a->parent) return NULL;
+    endpoint_t *best = NULL;
+    pthread_mutex_lock(&sub_mu);
+    for (int i = 0; i < CF.neps; i++) {
+        endpoint_t *e = &CF.eps[i];
+        if (e == a->ep || !orch_worker_ep(e) || ep_free_ex(a->parent, e, a) <= 0) continue;
+        app_lock();
+        /* only where the model is known: the probe ran for the old one */
+        int known = (e->model && *e->model && strcmp(e->model, "auto")) || e->detected_model;
+        int idle = known && e->busy < (e->parallel > 0 ? e->parallel : 1) && !e->waiting;
+        app_unlock();
+        if (idle) {
+            best = e;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&sub_mu);
+    return best;
 }
 
 /* the orchestra worker endpoint with the most free slots for parent, NULL
  * when none has one (sub_mu held). Ties go to the later endpoint: masters
  * hand out a batch in the listed order, so a task moved off a full one
  * takes the slot the batch reaches last, and the others keep theirs. */
-static endpoint_t *ep_freest_for(const agent_t *parent, int *free_out)
+static endpoint_t *ep_freest_for(const agent_t *parent, const agent_t *skip, int *free_out)
 {
     endpoint_t *best = NULL;
     int bf = 0;
     for (int i = 0; i < CF.neps; i++) {
         endpoint_t *e = &CF.eps[i];
         if (e->removed) continue;
-        if (CF.orchestra.workers.n && !sl_has(&CF.orchestra.workers, e->name)) continue;
-        int fr = ep_free_for(parent, e);
+        if (!orch_worker_ep(e)) continue;
+        int fr = ep_free_ex(parent, e, skip);
         if (fr > 0 && fr >= bf) best = e, bf = fr;
     }
     if (free_out) *free_out = bf;
@@ -243,21 +318,32 @@ static agent_t *sub_create(agent_t *parent, const char *task, const char *endpoi
     if (note && A.mode == MODE_ORCHESTRA && parent->kind == AK_MAIN) {
         pthread_mutex_lock(&sub_mu);
         if (!ep || ep_free_for(parent, ep) <= 0) {
-            endpoint_t *alt = ep_freest_for(parent, NULL);
+            endpoint_t *alt = ep_freest_for(parent, NULL, NULL);
             if (alt && ep)
                 *note = xasprintf("%s has no free slot (%s), so it runs on %s, which had one.", ep->name,
                                   ep == parent->ep ? "you, the lead, use it" : "its subagents use them all",
                                   alt->name);
+            else if (ep && places_wanted() >= sub_limit())
+                *note = xasprintf("max_parallel (%d) is reached: it starts when a subagent finishes, on the "
+                                  "endpoint that is free then.", sub_limit());
             else if (ep)
-                *note = xasprintf("Every endpoint is busy, so it waits for a free slot on %s; better start "
-                                  "it after the next report of wait.", ep->name);
+                *note = xasprintf("Every endpoint is busy, so it waits for a free slot on %s (or moves to one "
+                                  "that frees first); better start it after the next report of wait.", ep->name);
             if (alt) ep = alt;
         }
         pthread_mutex_unlock(&sub_mu);
     }
     /* no endpoint named: the one with the most free slots (in the orchestra
      * among its workers), so that idle nodes get the work */
-    if (!ep) ep = ep_least_busy(A.mode == MODE_ORCHESTRA ? &CF.orchestra.workers : NULL, parent->ep);
+    if (!ep && A.mode == MODE_ORCHESTRA) {
+        /* the worker endpoint with the most free slots, the master's own last */
+        pthread_mutex_lock(&sub_mu);
+        ep = ep_freest_for(parent, NULL, NULL);
+        pthread_mutex_unlock(&sub_mu);
+        for (int i = 0; !ep && i < CF.neps; i++)
+            if (orch_worker_ep(&CF.eps[i]) && &CF.eps[i] != parent->ep) ep = &CF.eps[i];
+    }
+    if (!ep) ep = ep_least_busy(NULL, parent->ep);
     char *line = xstrdup(desc && *desc ? desc : task);
     char *nl = strchr(line, '\n');
     if (nl) *nl = 0;
@@ -328,7 +414,7 @@ static int sub_limit(void)
     int n = 0;
     for (int i = 0; i < CF.neps; i++) {
         endpoint_t *e = &CF.eps[i];
-        if (e->removed || (CF.orchestra.workers.n && !sl_has(&CF.orchestra.workers, e->name))) continue;
+        if (!orch_worker_ep(e)) continue;
         n += e->parallel > 0 ? e->parallel : 1;
     }
     return n > 0 ? n : 1;
@@ -341,11 +427,30 @@ static char *sub_run(agent_t *a, char **err)
     pthread_mutex_lock(&sub_mu);
     int lim = sub_limit();
     if (sub_running >= lim) agent_set_state(a, AS_WAITING, "waiting for a place (%d at once)", lim);
+    a->sub_waiting = sub_running >= lim;
     while (sub_running >= sub_limit() && !a->cancel) pthread_cond_wait(&sub_cv, &sub_mu);
+    a->sub_waiting = 0;
     sub_running++;
+    /* it chose its endpoint when it was created; by now that one may be
+     * busy and another idle: it has made no request yet, so it moves */
+    if (A.mode == MODE_ORCHESTRA && a->parent && !a->cancel) {
+        endpoint_t *cur = a->ep;
+        if (cur->removed || !orch_worker_ep(cur) || ep_free_ex(a->parent, cur, a) <= 0) {
+            endpoint_t *alt = ep_freest_for(a->parent, a, NULL);
+            if (alt && alt != cur) {
+                app_lock();
+                a->ep = alt;
+                app_unlock();
+            }
+        }
+    }
+    a->sub_place = 1;
     pthread_mutex_unlock(&sub_mu);
     if (!a->cancel) agent_run_turn(a);
     else agent_set_state(a, AS_CANCELLED, NULL);
+    pthread_mutex_lock(&sub_mu);
+    a->sub_place = 0;
+    pthread_mutex_unlock(&sub_mu);
     claims_release(a);
     app_lock();
     a->running = 0;
@@ -425,18 +530,23 @@ static void sjob_status(agent_t *parent, strbuf *b)
     int total = 0;
     for (int e = 0; e < CF.neps; e++) {
         endpoint_t *ep = &CF.eps[e];
-        if (ep->removed) continue;
-        if (CF.orchestra.workers.n && !sl_has(&CF.orchestra.workers, ep->name)) continue;
+        if (!orch_worker_ep(ep)) continue;
         int fr = ep_free_for(parent, ep);
         if (fr > 0) {
             sb_printf(&idle, "%s%s: %d free", idle.len ? ", " : "", ep->name, fr);
             total += fr;
         }
     }
+    int use = usable(total), lim = sub_limit();
     pthread_mutex_unlock(&sub_mu);
-    if (idle.len)
+    if (idle.len && use > 0 && use < total)
+        sb_printf(b, ".\nIdle endpoints: %s; max_parallel (%d) lets %d more subagent%s run now.", idle.s, lim, use,
+                  use == 1 ? "" : "s");
+    else if (idle.len && use > 0)
         sb_printf(b, ".\nIdle endpoints (free slots, %d in all; each can run one more subagent now): %s.", total,
                   idle.s);
+    else if (idle.len)
+        sb_printf(b, ".\nIdle endpoints: none can take more now (max_parallel %d is reached).", lim);
     else sb_add(b, ".\nIdle endpoints: none.");
     sb_free(&idle);
 }
@@ -476,6 +586,12 @@ int orch_start_subagent(agent_t *parent, const char *task, const char *endpoint_
         j->done = 1;
         j->report = xstrdup("(The subagent could not be started.)");
         pthread_mutex_unlock(&sub_mu);
+        /* its files are free again, and it does not count as running */
+        claims_release(a);
+        app_lock();
+        a->running = 0;
+        app_unlock();
+        agent_set_state(a, AS_ERROR, "cannot start a thread");
         *msg = xstrdup("cannot start a thread");
         return -1;
     }
@@ -493,6 +609,7 @@ int orch_start_subagent(agent_t *parent, const char *task, const char *endpoint_
 
 void orch_team_changed(void)
 {
+    team_gen++; /* the master's agent tool is built anew */
     agent_t *main = A.main;
     if (!main) return;
     endpoint_t *def = &CF.eps[CF.default_ep];
@@ -513,7 +630,7 @@ void orch_team_changed(void)
         sb_add(&b, "The user changed your team. Endpoints for subagents now:");
         for (int i = 0; i < CF.neps; i++) {
             endpoint_t *e = &CF.eps[i];
-            if (e->removed || (CF.orchestra.workers.n && !sl_has(&CF.orchestra.workers, e->name))) continue;
+            if (!orch_worker_ep(e)) continue;
             sb_printf(&b, "\n- %s: %s", e->name, e->description ? e->description : ep_model(e));
         }
         sb_add(&b, "\nSubagents on removed endpoints were stopped; replan their work if needed.");
@@ -521,11 +638,13 @@ void orch_team_changed(void)
         sb_free(&b);
     }
     /* a running ensemble: workers whose endpoint left the team stop; the judge moves */
+    /* under the lock: the ensemble thread fills E.workers slot by slot
+     * (copies take a while) and frees it at the end of the run */
     app_lock();
     int n = E.workers ? E.nworkers : 0;
-    app_unlock();
     for (int i = 0; i < n; i++) {
         agent_t *w = E.workers[i];
+        if (!w) continue;
         int out = w->ep->removed || (CF.ensemble.workers.n && !sl_has(&CF.ensemble.workers, w->ep->name));
         if (out && w->running) {
             if (E.stopping) E.stopping[i] = 1;
@@ -533,6 +652,7 @@ void orch_team_changed(void)
             agent_note(main, 0, "Worker %d (%s) left the team and was stopped.", i + 1, w->ep->name);
         }
     }
+    app_unlock();
     if (E.judge) {
         endpoint_t *j = CF.ensemble.judge ? conf_endpoint(CF.ensemble.judge) : &CF.eps[CF.default_ep];
         if (j && j != E.judge->ep && j != E.judge->ep_next) {
@@ -1782,8 +1902,10 @@ static void *ensemble_thread(void *p)
         }
         free(given);
     }
+    app_lock();
     E.nworkers = (int)eps.n;
     E.workers = xcalloc(eps.n, sizeof(agent_t *));
+    app_unlock();
     char *hist = orch_history_text();
     strbuf task;
     sb_init(&task);
@@ -1832,7 +1954,9 @@ static void *ensemble_thread(void *p)
                         "implementation. It is not part of your changes.");
         agent_push(w, msg_user(wt.s, E.imgs, E.nimgs));
         sb_free(&wt);
+        app_lock();
         E.workers[i] = w;
+        app_unlock();
     }
     sb_free(&task);
     sl_free(&eps);
@@ -1897,6 +2021,11 @@ static void *ensemble_thread(void *p)
     /* the judge */
     set_phase(3, 0);
     if (!j) {
+        /* the judge's endpoint as it is now: the user may have changed it
+         * while the workers ran (and was told it takes effect) */
+        endpoint_t *now = CF.ensemble.judge ? conf_endpoint(CF.ensemble.judge) : NULL;
+        if (!now || now->removed) now = &CF.eps[CF.default_ep];
+        if (!now->removed) jep = now;
         j = agent_new(AK_JUDGE, "judge", jep, AF_VOTE | AF_NO_AGENT | AF_NO_ASK | (iso == ISO_COPY ? AF_READONLY : 0),
                       main, A.cwd);
         E.judge = j;

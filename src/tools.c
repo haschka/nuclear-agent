@@ -212,7 +212,7 @@ static json_object *orchestra_agent_tool(const agent_t *master)
     for (int i = 0; i < CF.neps; i++) {
         endpoint_t *e = &CF.eps[i];
         if (e->removed) continue;
-        if (CF.orchestra.workers.n && !sl_has(&CF.orchestra.workers, e->name)) continue;
+        if (!orch_worker_ep(e)) continue;
         int sl = e->parallel > 0 ? e->parallel : 1;
         int own = master && e == master->ep;
         sb_printf(&d, "- %s: %s (context %d tokens, %d slot%s%s%s)\n", e->name,
@@ -269,7 +269,18 @@ json_object *tools_for_agent(agent_t *a)
         tool_t *t = copy[i];
         if (!tool_allowed_for(a, t)) continue;
         if (!strcmp(t->name, "agent") && A.mode == MODE_ORCHESTRA && a->kind == AK_MAIN) {
-            json_object_array_add(arr, orchestra_agent_tool(a));
+            /* built once per agent: the probe fills in models and contexts
+             * later, and the prompt prefix must stay byte-stable; a team
+             * change (or the master moving) builds it anew */
+            int gen = orch_team_gen() * 64 + (int)(a->ep - CF.eps);
+            if (!a->otool || a->otool_gen != gen) {
+                json_object *o = orchestra_agent_tool(a);
+                free(a->otool);
+                a->otool = xstrdup(json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN));
+                a->otool_gen = gen;
+                json_object_put(o);
+            }
+            json_object_array_add(arr, jparse(a->otool, NULL));
             continue;
         }
         json_object *fn = json_object_new_object();

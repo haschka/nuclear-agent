@@ -5,8 +5,8 @@ Guidance for agents working in this repository.
 ## Project
 
 `nuclear-agent` is a coding agent TUI in C11 (GNU dialect): OpenAI-compatible
-chat endpoints, a full coding-agent tool set, MCP and LSP clients, three modes (single,
-ensemble with a judge, orchestra with subagents). The interface follows the
+chat endpoints, a full coding-agent tool set, MCP and LSP clients, four modes (single,
+ensemble with a judge, orchestra with subagents, team). The interface follows the
 author's hoopoe / iame / tissbook look and keys.
 
 ## Build and test
@@ -34,12 +34,14 @@ $(pkg-config --cflags ncursesw json-c libcurl) src/*.c -o na-asan $(pkg-config
 | `render.c/h` | Markdown, code (syntax colours), diffs and text to styled lines (`rlines_t`) |
 | `agent.c/h` | shared state `A` (one recursive mutex: `app_lock`), messages, the agent loop, the request JSON, compaction, permissions |
 | `orchestra.c` | modes: `orch_submit`, the ensemble pipeline, subagents (`orch_run_subagent`) |
+| `team.c` | the team mode: lanes of candidates in private copies, plan, check, ideators; a ledger of files |
 | `llm.c/h` | streaming chat completions, reasoning/think handling, text-form (Qwen) tool call recovery, endpoint probing |
 | `tools.c/h` | registry, aliases, filter, helpers (`tool_confirm`, `tool_path`, file tracking), agent/todos/question/vote tools |
 | `tools_fs.c` `tools_sh.c` `tools_web.c` | the built-in tools |
 | `tools_display.c` | the display tool: a nested X server (Xephyr) for GUI tests; the shell gets its DISPLAY |
 | `mcp.c/h`, `lsp.c/h` | MCP client (stdio, streamable HTTP, SSE), LSP client and lsp_* tools |
 | `conf.c/h` | configuration files |
+| `skills.c/h` | skills |
 | `access.c/h` | trust at the start, the file tools' access check, grants, `request_access` |
 | `sandbox.c/h` | the shell commands' sandbox (user and mount namespaces, prepared before fork) |
 | `session.c` | saved sessions |

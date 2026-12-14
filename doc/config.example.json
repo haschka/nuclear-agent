@@ -37,12 +37,10 @@
   },
   "lsp_auto": true,
   "permissions": {
-    "yolo": false,
     "allowed_tools": ["bash:git status*", "bash:make*"],
     "disabled_tools": ["sourcegraph"]
   },
   "access": { "read": [], "write": [] },
-  "unconfined": false,
   "max_steps": 0,
   "compact_at": 0.85,
   "tool_output_max": 30000,

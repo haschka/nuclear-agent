@@ -466,14 +466,15 @@ static int read_file_conf(const char *path, char **err)
         set_list(&CF.access_read, acc, "read", 1);
         set_list(&CF.access_write, acc, "write", 1);
     }
-    if (cur_origin != EO_PROJECT) CF.unconfined = jbool(root, "unconfined", CF.unconfined);
+    /* yolo and unconfined are never read from a file: only --yolo,
+     * --unconfined and the switches in the UI set them, for one run. A
+     * project may not allow tools either (that would switch the questions
+     * off just the same). */
     json_object *perm = jget(root, "permissions");
     if (perm) {
-        CF.yolo = jbool(perm, "yolo", CF.yolo);
-        set_list(&CF.allowed_tools, perm, "allowed_tools", 1);
+        if (cur_origin != EO_PROJECT) set_list(&CF.allowed_tools, perm, "allowed_tools", 1);
         set_list(&CF.disabled_tools, perm, "disabled_tools", 1);
     }
-    CF.yolo = jbool(root, "yolo", CF.yolo);
     set_list(&CF.disabled_tools, root, "disabled_tools", 1);
     if (jget(root, "context_files")) set_list(&CF.context_files, root, "context_files", 0);
     CF.max_steps = (int)jint(root, "max_steps", CF.max_steps);
@@ -503,18 +504,6 @@ static int read_file_conf(const char *path, char **err)
 }
 
 static char *user_conf_path(void) { return xasprintf("%s/config.json", config_dir()); }
-
-int conf_peek_unconfined(const char *explicit_path)
-{
-    char *p = explicit_path ? xstrdup(explicit_path) : user_conf_path();
-    char *txt = file_read(p, NULL);
-    free(p);
-    json_object *root = txt && *txt ? jparse(txt, NULL) : NULL;
-    free(txt);
-    int u = root && json_object_is_type(root, json_type_object) && jbool(root, "unconfined", 0);
-    if (root) json_object_put(root);
-    return u;
-}
 
 int conf_load(const char *explicit_path, char **err)
 {
@@ -780,13 +769,11 @@ static json_object *general_value(const char *k, int *known)
     if (!strcmp(k, "compact_at")) return json_object_new_double(CF.compact_at);
     if (!strcmp(k, "tool_output_max")) return json_object_new_int(CF.tool_output_max);
     if (!strcmp(k, "lsp_auto")) return json_object_new_boolean(CF.lsp_auto);
-    if (!strcmp(k, "permissions.yolo")) return json_object_new_boolean(CF.yolo);
     if (!strcmp(k, "permissions.allowed_tools")) return names_json(&CF.allowed_tools);
     if (!strcmp(k, "permissions.disabled_tools")) return names_json(&CF.disabled_tools);
     if (!strcmp(k, "context_files")) return names_json(&CF.context_files);
     if (!strcmp(k, "access.read")) return names_json(&CF.access_read);
     if (!strcmp(k, "access.write")) return names_json(&CF.access_write);
-    if (!strcmp(k, "unconfined")) return json_object_new_boolean(CF.unconfined);
     if (!strcmp(k, "skills.enabled")) return json_object_new_boolean(CF.skills.enabled);
     if (!strcmp(k, "skills.paths")) return names_json(&CF.skills.paths);
     if (!strcmp(k, "web_search.provider")) return str_or_null(CF.search.provider);
@@ -804,9 +791,16 @@ static json_object *general_value(const char *k, int *known)
 /* write the changed general keys into root */
 static void put_changed(json_object *root)
 {
+    /* yolo and unconfined do not belong in a file (any more) */
+    json_object_object_del(root, "yolo");
+    json_object_object_del(root, "unconfined");
+    json_object *perm = jget(root, "permissions");
+    if (perm && json_object_is_type(perm, json_type_object)) json_object_object_del(perm, "yolo");
     for (size_t i = 0; i < CF.changed.n; i++) {
         const char *k = CF.changed.v[i];
-        if (str_starts(k, "access.") || !strcmp(k, "unconfined")) continue; /* only the global file: conf_save_team */
+        /* only the global file (conf_save_team): a project may not open the
+         * disk or switch questions off */
+        if (str_starts(k, "access.") || !strcmp(k, "permissions.allowed_tools")) continue;
         int known;
         json_object *v = general_value(k, &known);
         if (!known) continue;
@@ -1026,11 +1020,11 @@ int conf_save_team(char **where, char **err)
     /* the access lists go to the global (or --config) file only: a project
      * file cannot open more of the disk */
     for (size_t i = 0; !r && i < CF.changed.n; i++)
-        if (str_starts(CF.changed.v[i], "access.") || !strcmp(CF.changed.v[i], "unconfined")) {
+        if (str_starts(CF.changed.v[i], "access.") || !strcmp(CF.changed.v[i], "permissions.allowed_tools")) {
             int known;
             json_object *v = general_value(CF.changed.v[i], &known);
             if (v && conf_save_setting(CF.changed.v[i], v) < 0) {
-                *err = xasprintf("cannot write the access lists to the global configuration");
+                *err = xasprintf("cannot write %s to the global configuration", CF.changed.v[i]);
                 r = -1;
             }
         }
@@ -1106,12 +1100,10 @@ const char *conf_example(void)
            "  },\n"
            "  \"lsp_auto\": true,\n"
            "  \"permissions\": {\n"
-           "    \"yolo\": false,\n"
            "    \"allowed_tools\": [\"bash:git status*\", \"bash:make*\"],\n"
            "    \"disabled_tools\": [\"sourcegraph\"]\n"
            "  },\n"
            "  \"access\": { \"read\": [], \"write\": [] },\n"
-           "  \"unconfined\": false,\n"
            "  \"max_steps\": 0,\n"
            "  \"compact_at\": 0.85,\n"
            "  \"tool_output_max\": 30000,\n"

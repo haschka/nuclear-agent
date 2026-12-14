@@ -928,7 +928,32 @@ static int ep_acquire(agent_t *a)
     /* a worker also waits while a coordinator queues for this endpoint:
      * the workers' turns would otherwise hold up the one that plans and
      * collects their results, and with it all of them */
+    int first = 1; /* no request of this agent yet: it may move */
+    for (int i = 0; i < a->n && first; i++)
+        if (a->m[i]->role == R_ASSISTANT) first = 0;
+    long long next_look = 0;
     while ((ep->busy >= ep->parallel || (!prio && ep->waiting_prio > 0)) && !a->cancel) {
+        if (first && a->kind == AK_SUB && now_ms() >= next_look) {
+            /* an orchestra subagent queued before its first request: an
+             * endpoint that frees up first takes it (the orchestra lock
+             * comes before the app lock, so look without it) */
+            next_look = now_ms() + 200;
+            app_unlock();
+            endpoint_t *alt = orch_better_ep(a);
+            app_lock();
+            if (alt && alt != ep && alt->busy < alt->parallel) {
+                if (waited) {
+                    ep->waiting--;
+                    if (prio) ep->waiting_prio--;
+                    waited = 0;
+                }
+                a->ep = alt;
+                ep = alt;
+                free(a->status);
+                a->status = NULL;
+                continue;
+            }
+        }
         if (!waited) {
             ep->waiting++;
             if (prio) ep->waiting_prio++;
@@ -984,6 +1009,10 @@ static int nap(agent_t *a, int ms)
  * llm result is filled */
 static msg_t *model_call(agent_t *a, json_object *tools, llm_result *r, int *overflow)
 {
+    /* defined on every return: a cancel while queued for a busy endpoint
+     * returns before llm_chat, and the caller frees r (free(): invalid
+     * size at quit, when every queued agent is cancelled at once) */
+    memset(r, 0, sizeof(*r));
     *overflow = 0;
     /* "auto": the model id comes from the server; ask before the first
      * request (servers like qe refuse unknown model names) */
@@ -1070,10 +1099,11 @@ static msg_t *model_call(agent_t *a, json_object *tools, llm_result *r, int *ove
         /* failed: drop an empty live message */
         app_lock();
         int empty = !m->content.len && !m->reasoning.len && !m->ncalls;
-        if (empty && a->n && a->m[a->n - 1] == m) {
-            a->n--;
-            /* the UI may hold the pointer until the next frame: keep it */
+        if (empty) {
+            /* stays in the list (messages live as long as their agent: the
+             * UI holds pointers), but is neither shown nor sent */
             m->archived = 1;
+            m->hidden = 1;
         } else {
             /* a partial answer stays visible but is not sent again */
             m->archived = 1;
@@ -1245,12 +1275,23 @@ static void run_tools(agent_t *a, msg_t *am, unsigned long *recent, int *nrecent
         /* the orchestra master's agent calls return at once (background) */
         if (par && !strcmp(t->name, "agent") && A.mode == MODE_ORCHESTRA && a->kind == AK_MAIN) par = 0;
         jobs[i] = (job_t){a, &am->calls[i], res[i], 0};
-        if (par && !a->cancel && pthread_create(&jobs[i].th, NULL, tool_thread, &jobs[i]) == 0) {
+        /* RUNNING before the thread starts: a fast tool (bad arguments)
+         * would otherwise set its result first and be overwritten */
+        int started = 0;
+        if (par && !a->cancel) {
+            app_lock();
+            int prev = jobs[i].res->status;
             jobs[i].res->status = TS_RUNNING;
-            nthreads++;
-        } else {
-            jobs[i].th = 0;
+            app_unlock();
+            started = pthread_create(&jobs[i].th, NULL, tool_thread, &jobs[i]) == 0;
+            if (!started) {
+                app_lock();
+                jobs[i].res->status = prev;
+                app_unlock();
+            }
         }
+        if (started) nthreads++;
+        else jobs[i].th = 0;
     }
     for (int i = 0; i < n; i++) {
         if (jobs[i].th) continue;
@@ -1668,6 +1709,17 @@ static int perm_wait(agent_t *a, perm_req_t *r)
     return 1;
 }
 
+/* the UI thread may still hold r (it read A.perms, then unlocked): the
+ * agent thread retires it, and the UI frees the retired ones at the top of
+ * its loop (perm_reap), where it holds none */
+static void perm_retire(perm_req_t *r)
+{
+    app_lock();
+    r->next = A.perms_dead;
+    A.perms_dead = r;
+    app_unlock();
+}
+
 static void perm_free(perm_req_t *r)
 {
     free(r->tool);
@@ -1707,6 +1759,7 @@ int perm_ask_ex(agent_t *a, const char *tool, const char *summary, const char *d
     r->detail = detail ? xstrdup(detail) : NULL;
     r->detail_kind = detail_kind;
     r->pattern = xstrdup(pattern ? pattern : tool);
+    r->force = force;
     sl_init(&r->options);
     perm_enqueue(a, r);
     app_lock();
@@ -1715,7 +1768,7 @@ int perm_ask_ex(agent_t *a, const char *tool, const char *summary, const char *d
     if (reply && r->reply) *reply = xstrdup(r->reply);
     a->state = prev == AS_ASKING ? AS_TOOL : prev;
     app_unlock();
-    perm_free(r);
+    perm_retire(r);
     app_wake();
     return allow;
 }
@@ -1736,19 +1789,40 @@ char *ask_user(agent_t *a, const char *question, const strlist *options)
     char *ans = answered && r->reply ? xstrdup(r->reply) : NULL;
     a->state = prev;
     app_unlock();
-    perm_free(r);
+    perm_retire(r);
     app_wake();
     return ans;
+}
+
+void perm_reap(void)
+{
+    app_lock();
+    perm_req_t *d = A.perms_dead;
+    A.perms_dead = NULL;
+    app_unlock();
+    while (d) {
+        perm_req_t *n = d->next;
+        perm_free(d);
+        d = n;
+    }
 }
 
 void perm_answer(perm_req_t *r, int allow, int always, const char *reply)
 {
     app_lock();
+    /* only a request still waiting: its agent may have been stopped
+     * while the user answered (it is then retired, not yet freed) */
+    int queued = 0;
     for (perm_req_t **pp = &A.perms; *pp; pp = &(*pp)->next)
         if (*pp == r) {
             *pp = r->next;
+            queued = 1;
             break;
         }
+    if (!queued) {
+        app_unlock();
+        return;
+    }
     r->next = NULL;
     r->answered = 1;
     r->allow = allow;

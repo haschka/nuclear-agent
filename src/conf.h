@@ -94,16 +94,16 @@ typedef struct {
     int nlsps;
     int lsp_auto;          /* start known servers found in PATH (1) */
 
-    int yolo;              /* no permission questions at all */
+    int yolo;              /* --yolo: no permission questions (never from a file) */
     strlist allowed_tools; /* run without asking: "view", "bash:git status*",
                               "mcp_github_*" */
     strlist disabled_tools;/* the filter: never offered to a model (globs) */
     strlist context_files; /* AGENTS.md, CRUSH.md, ... read into the prompt */
     strlist access_read;   /* directories outside the project the models may read */
     strlist access_write;  /* ... and change; both only from the global (or --config) file */
-    int unconfined;        /* meta-yolo: no trust question, no access checks, no sandbox,
-                              no directory questions, yolo on (for an agent that already
-                              runs in a sandboxed VM); global (or --config) file only */
+    int unconfined;        /* --unconfined: no trust question, no access checks, no sandbox,
+                              no directory questions (for an agent that already runs in a
+                              sandboxed VM). Independent of yolo; never from a file. */
 
     int mode;              /* start mode */
     struct {
@@ -167,9 +167,6 @@ extern conf_t CF;
 /* load the configuration (defaults when there is no file); 0 ok, -1 with
  * *err set (malloc'd) for an unreadable or invalid file */
 int conf_load(const char *explicit_path, char **err);
-/* "unconfined" of the global (or explicit) file, read before the trust
- * question (which conf_load must follow) */
-int conf_peek_unconfined(const char *explicit_path);
 endpoint_t *conf_endpoint(const char *name); /* NULL if unknown */
 int conf_endpoint_index(const char *name);   /* -1 if unknown */
 /* the model id actually sent for ep */
@@ -179,7 +176,7 @@ int ep_context(const endpoint_t *ep);
 const char *conf_example(void);
 /* write a sample config to the default path if none exists; the path */
 char *conf_write_example(void);
-/* set and save "yolo", "mode" or a tool filter change back to the user
+/* set and save "mode" or a tool filter change back to the user
  * config file (keeps other content) */
 int conf_save_setting(const char *key, json_object *value);
 /* the settings pane: a new MCP server (origin EO_NEW, removed until the

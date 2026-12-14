@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -1110,7 +1111,7 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
         return -1;
     }
     if (pid == 0) {
-        setpgid(0, 0);
+        proc_detach_tty();
         signal(SIGPIPE, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
@@ -1167,6 +1168,7 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
     }
     long long start = now_ms();
     int killed = 0;
+    long long kill_t = 0;
     for (;;) {
         struct pollfd pf[2] = {{out[0], POLLIN, 0}, {input ? in[1] : -1, POLLOUT, 0}};
         int pr = poll(pf, 2, 100);
@@ -1220,9 +1222,15 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
             kill(-pid, SIGTERM);
             killed = 1;
             start = now_ms();
-        } else if (killed && now_ms() - start > 2000) {
+        } else if (killed == 1 && now_ms() - start > 2000) {
             kill(-pid, SIGKILL);
             killed = 2;
+            kill_t = now_ms();
+        } else if (killed == 2 && now_ms() - kill_t > 1000) {
+            /* the group is dead, but a process that left it (setsid, a
+             * daemon) still holds the pipe: stop waiting for its EOF, or a
+             * timeout or C-g would wait for that process to end */
+            break;
         }
     }
     if (input) close(in[1]);
@@ -1238,6 +1246,19 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
     r->out = clean;
     r->len = strlen(clean);
     return 0;
+}
+
+void proc_detach_tty(void)
+{
+    if (setsid() >= 0) return;
+    /* the parent made it a group leader first: setsid is refused, so leave
+     * the terminal by hand */
+    setpgid(0, 0);
+    int t = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (t >= 0) {
+        ioctl(t, TIOCNOTTY);
+        close(t);
+    }
 }
 
 void proc_result_free(proc_result *r)

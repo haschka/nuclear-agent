@@ -183,6 +183,10 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
                    void (*on_out)(void *ud, const char *s, size_t n), void *ud,
                    int (*setup)(const void *), const void *setup_ud, proc_result *r);
 void proc_result_free(proc_result *r);
+/* in a forked child: its own session and process group, without the
+ * controlling terminal (so that /dev/tty cannot be opened and nothing can
+ * push keys into the user's terminal with TIOCSTI). System calls only. */
+void proc_detach_tty(void);
 
 /* ---- log --------------------------------------------------------------- */
 /* append to ~/.local/state/nuclear-agent/nuclear-agent.log (or $NA_LOG) */

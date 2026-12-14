@@ -669,7 +669,19 @@ int ui_getkey(int timeout_ms)
             /* wait for a key or a wake-up from another thread */
             struct pollfd pf[2] = {{0, POLLIN, 0}, {wake_fd, POLLIN, 0}};
             int pr = poll(pf, 2, timeout_ms);
-            if (pr < 0) return quit_flag ? KQUIT : -1; /* a signal */
+            if (pr < 0) {
+                /* a signal; SIGWINCH queues KEY_RESIZE inside curses, which
+                 * poll on stdin does not see: ask for it now, so the new
+                 * size is drawn at once and not a second later */
+                if (quit_flag) return KQUIT;
+                timeout(0);
+                wint_t c;
+                int rr = get_wch(&c);
+                if (rr == KEY_CODE_YES && c == KEY_RESIZE) return KEY_RESIZE;
+                if (rr == KEY_CODE_YES) ungetch((int)c);
+                else if (rr == OK) unget_wch(c);
+                return -1;
+            }
             if (pr == 0) return -1;
             if (tty_gone(pf[0].revents)) return KQUIT;
             if (!(pf[0].revents & POLLIN)) return -1;
@@ -694,6 +706,23 @@ int ui_getkey(int timeout_ms)
             }
             if (kprv3 > 0 && (int)ch == kprv3) return KMETA | KEY_PPAGE;
             if (knxt3 > 0 && (int)ch == knxt3) return KMETA | KEY_NPAGE;
+            if ((int)ch > KEY_MAX && ch != KEY_MOUSE && ch != KEY_RESIZE) {
+                /* extended keys share numbers with real characters (C-Up was
+                 * inserted as a letter): Ctrl+arrows by name, the rest out
+                 * of the way */
+                static int cu = -2, cd, cl, cr;
+                if (cu == -2) {
+                    cu = key_defined("\033[1;5A");
+                    cd = key_defined("\033[1;5B");
+                    cr = key_defined("\033[1;5C");
+                    cl = key_defined("\033[1;5D");
+                }
+                if (cu > 0 && (int)ch == cu) return KCTRL_UP;
+                if (cd > 0 && (int)ch == cd) return KCTRL_DOWN;
+                if (cl > 0 && (int)ch == cl) return KCTRL_LEFT;
+                if (cr > 0 && (int)ch == cr) return KCTRL_RIGHT;
+                return KEXT | (int)ch;
+            }
             if (ch == KEY_MOUSE) {
                 if (mouse_translate()) return KMOUSE;
                 timeout_ms = 0;
