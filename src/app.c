@@ -510,60 +510,24 @@ static void draw_selection_line(int y, int x, int w, int li, const rline_t *l)
     put_strn(y, x + used, w - used, sty(C_SELECTION), l->text + b0, b1 - b0);
 }
 
-static const char *const hints_idle[] = {"RET", "send", "M-RET", "newline", "C-x i", "image",
-                                          "C-x m", "mode", "C-x e", "model", "M-x", "commands",
-                                          "F1", "help", NULL};
-static const char *const hints_busy[] = {"C-g", "cancel", "RET", "queue message", "C-t", "thinking",
-                                          "C-x o", "agents", "F1", "help", NULL};
+/* most important first: what does not fit at the end is left out */
+static const char *const hints_idle[] = {"F1", "help", "RET", "send", "M-RET", "newline", "C-x m", "mode",
+                                          "M-x", "commands", "C-x e", "model", "C-x i", "image", NULL};
+static const char *const hints_busy[] = {"F1", "help", "C-g", "cancel", "RET", "queue message",
+                                          "C-x o", "agents", "C-t", "thinking", NULL};
 
+/* the top bar. What it shows, by importance: the state, YOLO or META-YOLO
+ * and the active mode always; then, while there is room, the context use,
+ * the ensemble or team status, the full name, every mode tab, the
+ * endpoint and the model. Down to 80 columns it stays one readable line. */
 static void draw_topbar(void)
 {
     int w = COLS;
     fill(0, 0, w, sty(C_NORMAL));
-    int x = 0;
-    x += put_str(0, x, w - x, sty(C_BADGE), " nuclear-agent ");
-    x += put_str(0, x, w - x, sty(C_NORMAL), " ");
-    static const char *const tabs[] = {"Single", "Ensemble", "Orchestra", "Team"};
-    for (int i = 0; i < MODE__COUNT; i++) {
-        x += put_str(0, x, w - x, sty(C_NORMAL), " ");
-        x += put_str(0, x, w - x, sty(i == A.mode ? C_TAB_ACTIVE : C_TAB), tabs[i]);
-    }
     agent_t *v = S.view ? S.view : A.main;
-    char *epl = xasprintf("   %s", v && v->ep ? v->ep->name : "");
-    x += put_str(0, x, w - x, sty(C_LABEL), epl);
-    free(epl);
-    if (v && v->ep) {
-        char *ml = xasprintf(" %s", ep_model(v->ep));
-        x += put_str_ell(0, x, NA_MIN(w - x, 28), sty(C_DIM), ml);
-        free(ml);
-    }
-    /* right side, from the right */
-    char clock[32];
-    time_t now = time(NULL);
-    struct tm tm;
-    localtime_r(&now, &tm);
-    strftime(clock, sizeof(clock), "%a %d %b %H:%M", &tm);
-    int rx = w - 1 - u8_width(clock);
-    if (rx <= x + 4) return;
-    put_str(0, rx, w - rx, sty(C_LABEL), clock);
-    rx -= 2;
-    /* context use */
-    if (v && v->ep) {
-        int ctx = ep_context(v->ep);
-        char a[16], b[16];
-        fmt_count(a, sizeof(a), v->ctx_tokens);
-        fmt_count(b, sizeof(b), ctx);
-        int pct = ctx ? (int)((long long)v->ctx_tokens * 100 / ctx) : 0;
-        char *t = xasprintf("ctx %d%% %s/%s", pct, a, b);
-        int tw = u8_width(t);
-        if (rx - tw > x + 2) {
-            rx -= tw;
-            put_str(0, rx, tw, sty(pct >= 80 ? C_WARN : C_DIM), t);
-            rx -= 2;
-        }
-        free(t);
-    }
-    /* pills: yolo, the state */
+    static const char *const tabs[] = {"Single", "Ensemble", "Orchestra", "Team"};
+
+    /* the state */
     const char *pill = "READY";
     int ps = C_PILL_OK;
     if (A.perms) pill = "ASK", ps = C_PILL_WARN;
@@ -579,30 +543,92 @@ static void draw_topbar(void)
         default: pill = "BUSY", ps = C_PILL_INFO; break;
         }
     } else if (A.main && A.main->state == AS_ERROR) pill = "ERROR", ps = C_PILL_BAD;
+    /* meta-yolo: no confinement, nothing asks */
+    const char *yolo = CF.unconfined ? "META-YOLO" : A.yolo ? "YOLO" : NULL;
+
+    /* the context use, long and short */
+    char *ctx_l = NULL, *ctx_s = NULL;
+    int ctx_warn = 0;
+    if (v && v->ep) {
+        int ctx = ep_context(v->ep);
+        char a[16], b[16];
+        fmt_count(a, sizeof(a), v->ctx_tokens);
+        fmt_count(b, sizeof(b), ctx);
+        int pct = ctx ? (int)((long long)v->ctx_tokens * 100 / ctx) : 0;
+        ctx_l = xasprintf("ctx %d%% %s/%s", pct, a, b);
+        ctx_s = xasprintf("ctx %d%%", pct);
+        ctx_warn = pct >= 80;
+    }
     char *os = orch_status();
+    const char *epn = v && v->ep ? v->ep->name : NULL;
+    const char *model = v && v->ep ? ep_model(v->ep) : NULL;
+
+    /* the widths; avail leaves a column at each end */
+    int pill_w = u8_width(pill) + 2, yolo_w = yolo ? u8_width(yolo) + 2 + 1 : 0;
+    int act_w = 1 + u8_width(tabs[A.mode]);
+    int tabs_w = 0;
+    for (int i = 0; i < MODE__COUNT; i++) tabs_w += 1 + u8_width(tabs[i]);
+    int avail = w - 1;
+    int used = 4 /* " na " */ + act_w + 2 + pill_w + yolo_w;
+    int brand_full = 0, all_tabs = 0, ctx_mode = 0, os_w = 0, ep_w = 0;
+    /* the upgrades in the order of importance */
+    if (ctx_s && used + u8_width(ctx_s) + 2 <= avail) ctx_mode = 1, used += u8_width(ctx_s) + 2;
     if (os) {
         int tw = u8_width(os);
-        if (rx - tw > x + 2) {
-            rx -= tw;
-            put_str(0, rx, tw, sty(C_ACCENT2), os);
-            rx -= 2;
+        if (used + tw + 2 <= avail) os_w = tw;
+        else if (avail - used - 2 >= 10) os_w = avail - used - 2; /* shortened */
+        used += os_w ? os_w + 2 : 0;
+    }
+    if (ctx_mode == 1 && used - u8_width(ctx_s) + u8_width(ctx_l) <= avail)
+        ctx_mode = 2, used += u8_width(ctx_l) - u8_width(ctx_s);
+    if (used + 11 <= avail) brand_full = 1, used += 11; /* " nuclear-agent " */
+    /* every tab only on wide screens, so that the bar does not change its
+     * layout when the status appears */
+    if (w >= 100 && used - act_w + tabs_w <= avail) all_tabs = 1, used += tabs_w - act_w;
+    if (epn && used + 3 + u8_width(epn) <= avail) ep_w = u8_width(epn), used += 3 + ep_w;
+    int model_w = model && ep_w ? NA_MIN(avail - used - 1, 28) : 0;
+    if (model_w < 6) model_w = 0;
+
+    /* the left side */
+    int x = 0;
+    x += put_str(0, x, w - x, sty(C_BADGE), brand_full ? " nuclear-agent " : " na ");
+    for (int i = 0; i < MODE__COUNT; i++) {
+        if (!all_tabs && i != (int)A.mode) continue;
+        x += put_str(0, x, w - x, sty(C_NORMAL), " ");
+        x += put_str(0, x, w - x, sty(i == A.mode ? C_TAB_ACTIVE : C_TAB), tabs[i]);
+    }
+    if (ep_w) {
+        x += 3;
+        x += put_str(0, x, ep_w, sty(C_LABEL), epn);
+        if (model_w) {
+            char *ml = xasprintf(" %s", model);
+            x += put_str_ell(0, x, model_w + 1, sty(C_DIM), ml);
+            free(ml);
         }
-        free(os);
     }
-    int pw = u8_width(pill) + 2;
-    if (rx - pw > x + 2) {
-        rx -= pw;
-        put_pill(0, rx, pw, ps, pill);
-        rx -= 1;
+    /* the right side, from the right */
+    int rx = w - 1;
+    if (ctx_mode) {
+        const char *t = ctx_mode == 2 ? ctx_l : ctx_s;
+        int tw = u8_width(t);
+        rx -= tw;
+        put_str(0, rx, tw, sty(ctx_warn ? C_WARN : C_DIM), t);
+        rx -= 2;
     }
-    if (CF.unconfined && rx - 12 > x + 2) {
-        /* meta-yolo: no confinement, nothing asks */
-        rx -= 12;
-        put_pill(0, rx, 12, C_PILL_BAD, "UNCONFINED");
-    } else if (A.yolo && rx - 6 > x + 2) {
-        rx -= 6;
-        put_pill(0, rx, 6, C_PILL_BAD, "YOLO");
+    if (os_w) {
+        rx -= os_w;
+        put_str_ell(0, rx, os_w, sty(C_ACCENT2), os);
+        rx -= 2;
     }
+    rx -= pill_w;
+    put_pill(0, rx, pill_w, ps, pill);
+    if (yolo) {
+        rx -= yolo_w;
+        put_pill(0, rx, yolo_w - 1, C_PILL_BAD, yolo);
+    }
+    free(os);
+    free(ctx_l);
+    free(ctx_s);
 }
 
 /* the side pane */

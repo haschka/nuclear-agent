@@ -449,7 +449,7 @@ int put_hints(int y, int x, int w, const char *const *kv)
     int used = 0;
     for (int i = 0; kv[i] && kv[i + 1]; i += 2) {
         int need = u8_width(kv[i]) + 1 + u8_width(kv[i + 1]) + (used ? 3 : 0);
-        if (used + need > w) break;
+        if (used + need > w) continue; /* a shorter later one may still fit */
         if (used) used += put_str(y, x + used, 3, sty(C_HINT), "   ");
         used += put_str(y, x + used, w - used, sty(C_HINT_KEY), kv[i]);
         used += put_str(y, x + used, w - used, sty(C_HINT), " ");
