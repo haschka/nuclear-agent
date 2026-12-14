@@ -58,6 +58,8 @@ static struct {
     int conv_y, conv_x, conv_h, conv_w;
     int side_y, side_x, side_h;
     agent_t *side_rows[256]; /* agent at a side pane row (relative) */
+    int side_top, side_total; /* the side pane's scroll offset and content height */
+    agent_t *side_view_shown; /* the viewed agent the pane last scrolled to */
     /* selection in transcript coordinates */
     int sel_on, sel_active;
     int sa_line, sa_col, sb_line, sb_col;
@@ -86,6 +88,7 @@ static struct {
     int think_all;       /* show all thinking unfolded */
     int tools_all;       /* show all tool output unfolded */
     int help;
+    int help_top, help_max; /* its scroll offset, and the largest one */
     int quit;
     int esc_armed;
     long long esc_ms;
@@ -671,13 +674,55 @@ static int side_heading(int y, int x, int w, const char *t, const char *count)
     return 1;
 }
 
+/* the side pane's agent at screen row y (for clicks) */
+static void side_mark(int y, agent_t *a)
+{
+    int r = y - S.side_y;
+    if (r >= 0 && r < S.side_h && r < 256) S.side_rows[r] = a;
+}
+
+static void side_clamp(void)
+{
+    int max = S.side_total - S.side_h;
+    if (S.side_top > max) S.side_top = max;
+    if (S.side_top < 0) S.side_top = 0;
+}
+
+/* the side pane scrolls: its content is drawn from row y0 - side_top on,
+ * clipped to the pane, so that no section is left out on a small screen */
+static void draw_side_content(int y0, int x, int h, int w, int *view_row);
+
 static void draw_side(int y0, int x, int h, int w)
 {
     S.side_y = y0;
     S.side_x = x;
     S.side_h = h;
+    side_clamp();
+    int vrow = -1;
+    draw_side_content(y0, x, h, w, &vrow);
+    /* another agent viewed (C-x o, M-1..9, a click): scroll to its row */
+    agent_t *v = S.view ? S.view : A.main;
+    if (v != S.side_view_shown) {
+        S.side_view_shown = v;
+        int top = S.side_top;
+        if (vrow >= 0 && vrow < top) top = vrow > 1 ? vrow - 1 : 0;
+        else if (vrow >= top + h) top = vrow - h + 2;
+        if (top != S.side_top) {
+            S.side_top = top;
+            side_clamp();
+            for (int r = 0; r < h; r++) fill(y0 + r, x, w, sty(C_NORMAL));
+            draw_side_content(y0, x, h, w, &vrow);
+        }
+    }
+    draw_scroll_edge(y0, x + w, h, S.side_top, S.side_total);
+}
+
+static void draw_side_content(int y0, int x, int h, int w, int *view_row)
+{
     memset(S.side_rows, 0, sizeof(S.side_rows));
-    int y = y0, end = y0 + h;
+    ui_clip_rows(y0, y0 + h);
+    int vy0 = y0 - S.side_top;
+    int y = vy0, end = vy0 + 1000000; /* everything; the clip shows the window */
     /* agents: the main one, then the others in creation order, children
      * after their parents */
     char cnt[16];
@@ -687,20 +732,23 @@ static void draw_side(int y0, int x, int h, int w)
         agent_t *a = A.agents[i];
         if (a->parent) continue;
         side_agent_row(y, x, w, a, 0);
-        if (y - y0 < 256) S.side_rows[y - y0] = a;
+        side_mark(y, a);
+        if (a == S.view) *view_row = y - vy0;
         y++;
         /* children, depth first (two levels) */
         for (int k = 0; k < A.nagents && y < end; k++) {
             agent_t *c = A.agents[k];
             if (c->parent != a) continue;
             side_agent_row(y, x, w, c, 1);
-            if (y - y0 < 256) S.side_rows[y - y0] = c;
+            side_mark(y, c);
+            if (c == S.view) *view_row = y - vy0;
             y++;
             for (int j = 0; j < A.nagents && y < end; j++) {
                 agent_t *g = A.agents[j];
                 if (g->parent != c) continue;
                 side_agent_row(y, x, w, g, 2);
-                if (y - y0 < 256) S.side_rows[y - y0] = g;
+                side_mark(y, g);
+                if (g == S.view) *view_row = y - vy0;
                 y++;
             }
         }
@@ -820,6 +868,8 @@ static void draw_side(int y0, int x, int h, int w)
             free(n);
         }
     }
+    ui_clip_rows(0, 0);
+    S.side_total = y - vy0;
 }
 
 /* the activity line above the composer */
@@ -1108,6 +1158,7 @@ static void draw_help(void)
         "C-x j  /jobs", "background jobs: output, stop",
         "C-x &", "move the running command to the background",
         "C-x 1", "show or hide the side pane",
+        "M-PgUp M-PgDn", "scroll the side pane (also: the wheel over it)",
         "M-x", "commands, with completion",
         "/skills  /<skill> ...", "list the skills / use one for a request",
         "C-l", "redraw",
@@ -1128,11 +1179,21 @@ static void draw_help(void)
     for (int i = 0; i < h; i++) fill(y + i, x, w, sty(C_NORMAL));
     box_u(y, x, h, w, sty(C_BORDER));
     edge_text(y, x + 2, w - 4, sty(C_TITLE_FOCUS), "Keys");
-    for (int i = 0; i < n && i < h - 4; i++) {
-        put_str(y + 2 + i, x + 2, kw, sty(C_HINT_KEY), keys[2 * i]);
-        put_str_ell(y + 2 + i, x + 4 + kw, w - kw - 6, sty(C_NORMAL), keys[2 * i + 1]);
+    /* on a small screen it scrolls (arrows, PgUp PgDn, the wheel) */
+    int rows = h - 4;
+    S.help_max = n > rows ? n - rows : 0;
+    if (S.help_top > S.help_max) S.help_top = S.help_max;
+    if (S.help_top < 0) S.help_top = 0;
+    for (int r = 0; r < rows && S.help_top + r < n; r++) {
+        int i = S.help_top + r;
+        put_str(y + 2 + r, x + 2, kw, sty(C_HINT_KEY), keys[2 * i]);
+        put_str_ell(y + 2 + r, x + 4 + kw, w - kw - 6, sty(C_NORMAL), keys[2 * i + 1]);
     }
-    edge_text_right(y + h - 1, x + w - 2, w - 4, sty(C_TITLE), "any key closes");
+    draw_scroll_edge(y + 2, x + w - 1, rows, S.help_top, n);
+    edge_text_right(y + h - 1, x + w - 2, w - 4, sty(C_TITLE),
+                    S.help_max ? (S.help_top < S.help_max ? "more below: arrows, PgDn; other keys close"
+                                                          : "arrows, PgUp scroll; other keys close")
+                               : "any key closes");
 }
 
 static void draw_hints(int y)
@@ -3580,7 +3641,7 @@ static void run_command(const char *c)
         if (p) message(0, "Configuration: %s", p);
         else message(1, "Cannot write the configuration");
         free(p);
-    } else if (!strcmp(c, "help")) S.help = 1;
+    } else if (!strcmp(c, "help")) S.help = 1, S.help_top = 0;
     else if (!strcmp(c, "quit")) S.quit = 1;
     else message(1, "Unknown command: %s", c);
 }
@@ -4249,7 +4310,8 @@ static void on_mouse(void)
     perm_req_t *pr = A.perms;
     app_unlock();
     if (S.help) {
-        S.help = 0;
+        if (e->type == MB_WHEEL_UP || e->type == MB_WHEEL_DOWN) S.help_top += e->type == MB_WHEEL_UP ? -3 : 3;
+        else if (e->type == MB_PRESS) S.help = 0;
         return;
     }
     if (pr) {
@@ -4261,7 +4323,12 @@ static void on_mouse(void)
     case MB_WHEEL_UP:
     case MB_WHEEL_DOWN: {
         int d = e->type == MB_WHEEL_UP ? -3 : 3;
-        if (e->x < S.side_w) break;
+        if (e->x < S.side_w) {
+            /* over the side pane: it scrolls */
+            S.side_top += d;
+            side_clamp();
+            break;
+        }
         S.top += d;
         if (S.top < 0) S.top = 0;
         S.follow = S.top >= S.nvl - S.conv_h;
@@ -4462,7 +4529,19 @@ static void on_key(int k)
         return;
     }
     if (S.help) {
-        S.help = 0;
+        /* scrolling keys move it; any other closes it */
+        int pg = LINES > 8 ? LINES - 8 : 1;
+        switch (k) {
+        case KEY_UP: case CTRL('p'): S.help_top--; break;
+        case KEY_DOWN: case CTRL('n'): S.help_top++; break;
+        case KEY_PPAGE: case KMETA | 'v': S.help_top -= pg; break;
+        case KEY_NPAGE: case CTRL('v'): case ' ': S.help_top += pg; break;
+        case KEY_HOME: case KMETA | '<': S.help_top = 0; break;
+        case KEY_END: case KMETA | '>': S.help_top = S.help_max; break;
+        default: S.help = 0; break;
+        }
+        if (S.help_top < 0) S.help_top = 0;
+        if (S.help_top > S.help_max) S.help_top = S.help_max;
         return;
     }
     app_lock();
@@ -4546,7 +4625,7 @@ static void on_key(int k)
         }
         return;
     case CTRL('l'): ui_force_full_redraw(); return;
-    case KEY_F(1): S.help = 1; return;
+    case KEY_F(1): S.help = 1, S.help_top = 0; return;
     case KEY_F(2): run_command("mouse"); return;
     case KEY_F(3): cmd_settings(); return;
     case KMETA | 'x': {
@@ -4565,6 +4644,15 @@ static void on_key(int k)
         free(c);
         return;
     }
+    case KMETA | KEY_PPAGE:
+    case KMETA | KEY_NPAGE:
+        /* the side pane, a page at a time */
+        if (S.side_w) {
+            int pg = S.side_h > 3 ? S.side_h - 2 : 1;
+            S.side_top += k == (KMETA | KEY_PPAGE) ? -pg : pg;
+            side_clamp();
+        }
+        return;
     case KEY_PPAGE:
     case KMETA | 'v':
         S.top -= S.conv_h - 2;

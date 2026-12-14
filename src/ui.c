@@ -303,9 +303,26 @@ const char *spinner(long long t)
 
 /* ---- drawing helpers --------------------------------------------------- */
 
+static int clip_top, clip_bot; /* clip_bot 0: no clip */
+
+void ui_clip_rows(int top, int bot)
+{
+    clip_top = top;
+    clip_bot = bot;
+}
+
+static int clipped(int y) { return clip_bot && (y < clip_top || y >= clip_bot); }
+
 int put_strn(int y, int x, int w, int attr, const char *s, size_t n)
 {
     if (w <= 0 || !s || y < 0 || y >= LINES || x >= COLS) return 0;
+    /* a clipped row still reports its width, so that layouts stay the same */
+    if (clipped(y)) {
+        char *t = xstrndup(s, n);
+        int sw = u8_width(t);
+        free(t);
+        return sw < w ? sw : w;
+    }
     if (x + w > COLS) w = COLS - x;
     attrset(attr);
     move(y, x);
@@ -371,7 +388,7 @@ void put_str_right(int y, int x, int w, int attr, const char *s)
 
 void fill(int y, int x, int w, int attr)
 {
-    if (w <= 0 || y < 0 || y >= LINES) return;
+    if (w <= 0 || y < 0 || y >= LINES || clipped(y)) return;
     if (x + w > COLS) w = COLS - x;
     attrset(attr);
     mvhline(y, x, ' ', w);
@@ -668,6 +685,15 @@ int ui_getkey(int timeout_ms)
             return quit_flag ? KQUIT : -1;
         }
         if (r == KEY_CODE_YES) {
+            static int kprv3 = -2, knxt3 = -2;
+            if (kprv3 == -2) {
+                /* Alt+PgUp/PgDn as xterm and most others send them, when
+                 * the terminal description knows them (kPRV3, kNXT3) */
+                kprv3 = key_defined("\033[5;3~");
+                knxt3 = key_defined("\033[6;3~");
+            }
+            if (kprv3 > 0 && (int)ch == kprv3) return KMETA | KEY_PPAGE;
+            if (knxt3 > 0 && (int)ch == knxt3) return KMETA | KEY_NPAGE;
             if (ch == KEY_MOUSE) {
                 if (mouse_translate()) return KMOUSE;
                 timeout_ms = 0;

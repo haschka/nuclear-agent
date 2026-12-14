@@ -50,6 +50,9 @@ int put_strn(int y, int x, int w, int attr, const char *s, size_t n);
 int put_str_ell(int y, int x, int w, int attr, const char *s);
 void put_str_right(int y, int x, int w, int attr, const char *s);
 void fill(int y, int x, int w, int attr);
+/* only rows top..bot-1 are drawn (put_strn, fill and what uses them) until
+ * ui_clip_rows(0, 0) lifts it: for a scrolled pane drawn at shifted rows */
+void ui_clip_rows(int top, int bot);
 void hline_u(int y, int x, int w, int attr, const char *glyph);
 void vline_u(int y, int x, int h, int attr, const char *glyph);
 void box_u(int y, int x, int h, int w, int attr);
