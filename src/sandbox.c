@@ -98,7 +98,10 @@ __attribute__((constructor)) static void note_start(void) { t_start = time(NULL)
  * whenever they were made */
 static int sensitive_tmp(const char *name)
 {
-    static const char *const pre[] = {"tmux-", ".X11-unix", "ssh-", ".ICE-unix", "screen", "dbus-",
+    /* not .X11-unix: the user's X server is older than this process and
+     * hidden by that, while an Xvfb the agent starts itself must stay
+     * reachable from its next command */
+    static const char *const pre[] = {"tmux-", "ssh-", ".ICE-unix", "screen", "dbus-",
                                       "emacs", "kitty", ".font-unix", "pulse-", "systemd-", NULL};
     for (int i = 0; pre[i]; i++)
         if (!strncmp(name, pre[i], strlen(pre[i]))) return 1;
