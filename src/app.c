@@ -1351,7 +1351,28 @@ static void draw_minibuffer(int y, int *cy, int *cx)
     }
 }
 
-static void draw(void)
+/* dialogs open on top of the screen (menus, forms), innermost last: each
+ * frame draws them all, so a minibuffer or a nested menu keeps its dialog
+ * visible, and the terminal gets one update per frame, never the screen
+ * without its dialog first (that flickered and doubled the output) */
+typedef struct {
+    void (*fn)(void *);
+    void *arg;
+} overlay_t;
+static overlay_t overlays[8];
+static int noverlays;
+
+static void overlay_push(void (*fn)(void *), void *arg)
+{
+    if (noverlays < (int)ARRAY_LEN(overlays)) overlays[noverlays] = (overlay_t){fn, arg};
+    noverlays++;
+}
+
+static void overlay_pop(void) { noverlays--; }
+
+/* the whole screen into curses' buffer, not yet sent: callers that paint
+ * a box on top call refresh() once afterwards */
+static void draw_frame(void)
 {
     erase();
     app_lock();
@@ -1428,14 +1449,20 @@ static void draw(void)
     if (pr) draw_perm(pr);
     app_unlock();
     if (S.help) draw_help();
+    for (int i = 0; i < noverlays && i < (int)ARRAY_LEN(overlays); i++) overlays[i].fn(overlays[i].arg);
     if (MB.open) draw_minibuffer(LINES - 1, &cy, &cxp);
     else draw_hints(LINES - 1);
-    if (cy >= 0 && !S.help && (!pr || MB.open)) {
+    if (cy >= 0 && !S.help && (!pr || MB.open) && (!noverlays || MB.open)) {
         curs_set(1);
         move(cy, cxp);
     } else {
         curs_set(0);
     }
+}
+
+static void draw(void)
+{
+    draw_frame();
     refresh();
 }
 
@@ -1622,6 +1649,57 @@ static char *mb_read(const char *prompt, const char *initial, completer_fn comp)
     return res;
 }
 
+typedef struct {
+    const char *title, *footer;
+    char **items;
+    int n, sel, top, *toggles;
+    int y, x, h, w, rows; /* the box, as last drawn (for the mouse) */
+} menu_t;
+
+static int menu_last_top; /* the scroll of the menu that closed last */
+
+static void menu_draw(void *arg)
+{
+    menu_t *m = arg;
+    int n = m->n, sel = m->sel;
+    int w = 0;
+    for (int i = 0; i < n; i++) w = NA_MAX(w, u8_width(m->items[i]));
+    w += m->toggles ? 10 : 6;
+    /* wide enough for the title and the footer too (still within the screen) */
+    if (m->title) w = NA_MAX(w, u8_width(m->title) + 6);
+    if (m->footer) w = NA_MAX(w, u8_width(m->footer) + 6);
+    w = NA_MIN(NA_MAX(w, 40), COLS - 4);
+    int h = NA_MIN(n + 4, LINES - 4);
+    if (h < 5) h = NA_MIN(5, LINES);
+    int y = (LINES - h) / 2, x = (COLS - w) / 2, rows = h - 4;
+    if (rows < 1) rows = 1;
+    if (sel < m->top) m->top = sel;
+    if (sel >= m->top + rows) m->top = sel - rows + 1;
+    if (m->top < 0) m->top = 0;
+    int top = m->top;
+    m->y = y, m->x = x, m->h = h, m->w = w, m->rows = rows;
+    for (int i = 0; i < h; i++) fill(y + i, x, w, sty(C_NORMAL));
+    box_u(y, x, h, w, sty(C_ACCENT));
+    edge_text(y, x + 2, w - 4, sty(C_TITLE_FOCUS), m->title);
+    for (int i = 0; i < rows && top + i < n; i++) {
+        int k = top + i;
+        int a = k == sel ? sty(C_SELECTED) : sty(C_NORMAL);
+        fill(y + 2 + i, x + 1, w - 2, a);
+        int c = x + 2;
+        if (k == sel) put_str(y + 2 + i, x + 1, 1, sty_on(C_ACCENT, C_SELECTED), G.bar);
+        if (m->toggles) {
+            int on = m->toggles[k];
+            c += put_str(y + 2 + i, c, 4, k == sel ? sty_on(on ? C_OK : C_DIM, C_SELECTED) : sty(on ? C_OK : C_DIM),
+                         on ? "[x]" : "[ ]");
+            c++;
+        }
+        put_str_ell(y + 2 + i, c, x + w - c - 2, a, m->items[k]);
+    }
+    if (n > rows) draw_scroll_edge(y + 2, x + w - 1, rows, top, n);
+    edge_text_right(y + h - 1, x + w - 2, w - 4, sty(C_TITLE),
+                    m->footer ? m->footer : m->toggles ? "SPC switch  RET done" : "RET choose  C-g cancel");
+}
+
 /* a list to choose from; returns the index or -1. With toggles (non-NULL)
  * SPC switches entries and RET closes. */
 /* a framed list; RET returns the index, C-g -1; a key in keys returns
@@ -1629,52 +1707,30 @@ static char *mb_read(const char *prompt, const char *initial, completer_fn comp)
 static int menu_ex(const char *title, char **items, int n, int *selp, int *toggles, const char *footer,
                    const char *keys)
 {
-    int sel = *selp, top = 0;
+    menu_t m = {.title = title, .footer = footer, .items = items, .n = n, .sel = *selp, .toggles = toggles};
+    if (m.sel >= n) m.sel = n > 0 ? n - 1 : 0;
+    if (m.sel < 0) m.sel = 0;
+    overlay_push(menu_draw, &m);
 #define MRET(v) \
     do { \
-        *selp = sel; \
+        overlay_pop(); \
+        *selp = m.sel; \
+        menu_last_top = m.top; \
         return (v); \
     } while (0)
+    int redraw = 1;
     for (;;) {
-        draw();
-        curs_set(0); /* a dialog on top: no cursor in the composer below */
-        int w = 0;
-        for (int i = 0; i < n; i++) w = NA_MAX(w, u8_width(items[i]));
-        w += toggles ? 10 : 6;
-        /* wide enough for the title and the footer too (still within the screen) */
-        if (title) w = NA_MAX(w, u8_width(title) + 6);
-        if (footer) w = NA_MAX(w, u8_width(footer) + 6);
-        w = NA_MIN(NA_MAX(w, 40), COLS - 4);
-        int h = NA_MIN(n + 4, LINES - 4);
-        int y = (LINES - h) / 2, x = (COLS - w) / 2, rows = h - 4;
-        if (sel < top) top = sel;
-        if (sel >= top + rows) top = sel - rows + 1;
-        for (int i = 0; i < h; i++) fill(y + i, x, w, sty(C_NORMAL));
-        box_u(y, x, h, w, sty(C_ACCENT));
-        edge_text(y, x + 2, w - 4, sty(C_TITLE_FOCUS), title);
-        for (int i = 0; i < rows && top + i < n; i++) {
-            int k = top + i;
-            int a = k == sel ? sty(C_SELECTED) : sty(C_NORMAL);
-            fill(y + 2 + i, x + 1, w - 2, a);
-            int c = x + 2;
-            if (k == sel) put_str(y + 2 + i, x + 1, 1, sty_on(C_ACCENT, C_SELECTED), G.bar);
-            if (toggles) {
-                c += put_str(y + 2 + i, c, 4, k == sel ? sty_on(toggles[k] ? C_OK : C_DIM, C_SELECTED) : sty(toggles[k] ? C_OK : C_DIM),
-                             toggles[k] ? "[x]" : "[ ]");
-                c++;
-            }
-            put_str_ell(y + 2 + i, c, x + w - c - 2, a, items[k]);
-        }
-        if (n > rows) draw_scroll_edge(y + 2, x + w - 1, rows, top, n);
-        edge_text_right(y + h - 1, x + w - 2, w - 4, sty(C_TITLE),
-                        footer ? footer : toggles ? "SPC switch  RET done" : "RET choose  C-g cancel");
-        refresh();
+        /* curses sends only what changed: an idle dialog costs the
+         * terminal nothing, while the screen below may still move */
+        if (redraw) draw();
+        redraw = 1;
         int k = ui_getkey(250);
         if (k < 0) {
             wake_drain();
             continue;
         }
         if (k == KQUIT) MRET(-1);
+        int sel = m.sel, rows = m.rows;
         switch (k) {
         case KEY_UP:
         case CTRL('p'): if (sel > 0) sel--; break;
@@ -1688,9 +1744,13 @@ static int menu_ex(const char *title, char **items, int n, int *selp, int *toggl
         case KMETA | '<': sel = 0; break;
         case KEY_END:
         case KMETA | '>': sel = n - 1; break;
+        case KEY_RESIZE: ui_force_full_redraw(); break;
         case ' ':
             if (toggles && n) toggles[sel] = !toggles[sel];
-            else if (!toggles) MRET(sel);
+            else if (!toggles) {
+                m.sel = sel;
+                MRET(sel);
+            }
             break;
         case '\r':
         case CTRL('j'): MRET(toggles ? 0 : sel);
@@ -1699,20 +1759,27 @@ static int menu_ex(const char *title, char **items, int n, int *selp, int *toggl
         case 'q': MRET(toggles ? 0 : -1);
         case KMOUSE: {
             const mouse_ev *e = ui_last_mouse();
-            int row = e->y - (y + 2);
+            int row = e->y - (m.y + 2);
             if (e->type == MB_WHEEL_UP && sel > 0) sel--;
             else if (e->type == MB_WHEEL_DOWN && sel + 1 < n) sel++;
-            else if ((e->type == MB_PRESS || e->type == MB_CLICK2) && row >= 0 && row < rows && top + row < n) {
-                sel = top + row;
+            else if ((e->type == MB_PRESS || e->type == MB_CLICK2) && row >= 0 && row < rows && m.top + row < n) {
+                sel = m.top + row;
                 if (toggles) toggles[sel] = !toggles[sel];
-                else if (e->type == MB_CLICK2 || e->type == MB_PRESS) MRET(sel);
+                else {
+                    m.sel = sel;
+                    MRET(sel);
+                }
+            } else {
+                redraw = 0; /* motion, a release: nothing to show */
             }
             break;
         }
         default:
             if (keys && k > 0 && k < 128 && strchr(keys, k)) MRET(1000 + k);
+            redraw = 0;
             break;
         }
+        m.sel = sel;
     }
 #undef MRET
 }
@@ -1973,14 +2040,22 @@ static int form(const char *title, field_t *f, int n, int *dirty)
                 free(v);
             }
         }
-        int k = menu_ex(title, items, n, &sel, NULL, "RET edit  SPC switch  C-g back", " ");
+        static const char footer[] = "RET edit  SPC switch  C-g back";
+        int k = menu_ex(title, items, n, &sel, NULL, footer, " ");
+        form_sel = sel;
+        if (k == 1000 + ' ') k = sel;
+        if (k >= 0 && f[k].type != FT_ACTION) {
+            /* the form stays on screen under the minibuffer or the choice */
+            menu_t keep = {.title = title, .footer = footer, .items = items, .n = n, .sel = sel, .top = menu_last_top};
+            overlay_push(menu_draw, &keep);
+            if (field_edit(&f[k]) && dirty) *dirty = 1;
+            overlay_pop();
+            k = -2;
+        }
         for (int i = 0; i < n; i++) free(items[i]);
         free(items);
-        form_sel = sel;
-        if (k < 0) return -1;
-        if (k == 1000 + ' ') k = sel;
-        if (f[k].type == FT_ACTION) return k;
-        if (field_edit(&f[k]) && dirty) *dirty = 1;
+        if (k == -1) return -1;
+        if (k >= 0) return k;
     }
 }
 
@@ -3491,7 +3566,7 @@ static void view_job_output(int id)
         free(clean);
         int nl = (int)lines.n;
 
-        draw();
+        draw_frame();
         curs_set(0);
         int w = COLS - 4, h = LINES - 2;
         int y = 1, x = 2, rows = h - 4;
@@ -3621,7 +3696,7 @@ static void view_text(const char *title, const char *text)
 {
     int top = 0;
     for (;;) {
-        draw();
+        draw_frame();
         curs_set(0);
         int w = COLS - 4, h = LINES - 2;
         int y = 1, x = 2, rows = h - 4;
