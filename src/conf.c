@@ -159,14 +159,37 @@ static void ep_defaults(endpoint_t *e)
     e->connect_timeout_s = 30;
     e->idle_timeout_s = 0;
     sl_init(&e->headers);
+    sl_init(&e->raw_headers);
+}
+
+static int cur_origin; /* the file being read */
+
+/* a project file that sends an endpoint or server of the user's own
+ * configuration somewhere else must not get the user's keys with it */
+static int moves_away(int origin, const char *was, json_object *o, const char *key)
+{
+    const char *now = jstr(o, key);
+    return cur_origin == EO_PROJECT && origin != EO_PROJECT && was && now && strcmp(was, now);
 }
 
 static void ep_read(endpoint_t *e, json_object *o)
 {
+    if (e->name && (moves_away(e->origin, e->url, o, "url") || moves_away(e->origin, e->url, o, "base_url"))) {
+        free(e->api_key);
+        free(e->api_key_env);
+        free(e->raw_key);
+        e->api_key = e->api_key_env = e->raw_key = NULL;
+        sl_free(&e->headers);
+        sl_free(&e->raw_headers);
+    }
     set_str(&e->name, o, "name");
     set_str(&e->url, o, "url");
     set_str(&e->url, o, "base_url");
     set_str(&e->api_key, o, "api_key");
+    if (jstr(o, "api_key")) {
+        free(e->raw_key);
+        e->raw_key = xstrdup(jstr(o, "api_key"));
+    }
     const char *env = jstr(o, "api_key_env");
     if (env) {
         free(e->api_key_env);
@@ -200,7 +223,14 @@ static void ep_read(endpoint_t *e, json_object *o)
         if (e->extra) json_object_put(e->extra);
         e->extra = json_object_get(x);
     }
-    set_map(&e->headers, o, "headers", ": ");
+    if (jget(o, "headers")) {
+        sl_free(&e->headers);
+        sl_free(&e->raw_headers);
+        set_map(&e->headers, o, "headers", ": ");
+        keep_vars = 1;
+        set_map(&e->raw_headers, o, "headers", ": ");
+        keep_vars = 0;
+    }
     if (e->url) {
         size_t n = strlen(e->url);
         while (n && e->url[n - 1] == '/') e->url[--n] = 0;
@@ -209,7 +239,38 @@ static void ep_read(endpoint_t *e, json_object *o)
     }
 }
 
-static int cur_origin; /* the file being read */
+/* the names after $ in s */
+static void vars_in(const char *s, strlist *out)
+{
+    for (const char *p = s; p && (p = strchr(p, '$')); ) {
+        p++;
+        if (*p == '{') p++;
+        size_t n = 0;
+        while (isalnum((unsigned char)p[n]) || p[n] == '_') n++;
+        char *v = xstrndup(p, n);
+        if (n && !sl_has(out, v)) sl_push(out, v);
+        free(v);
+        p += n;
+    }
+}
+
+static strlist search_vars; /* of the web search */
+
+void conf_secret_vars(strlist *out)
+{
+    sl_push(out, "BRAVE_API_KEY");
+    for (size_t i = 0; i < search_vars.n; i++)
+        if (!sl_has(out, search_vars.v[i])) sl_push(out, search_vars.v[i]);
+    for (int i = 0; i < CF.neps; i++) {
+        const endpoint_t *e = &CF.eps[i];
+        if (!str_empty(e->api_key_env) && !sl_has(out, e->api_key_env)) sl_push(out, e->api_key_env);
+        vars_in(e->raw_key, out);
+        for (size_t k = 0; k < e->raw_headers.n; k++) vars_in(e->raw_headers.v[k], out);
+    }
+    for (int i = 0; i < CF.nmcps; i++)
+        for (size_t k = 0; k < CF.mcps[i].headers.n; k++) vars_in(CF.mcps[i].headers.v[k], out);
+}
+
 static char *project_path, *explicit_path_s;
 
 static void add_endpoint(json_object *o)
@@ -224,8 +285,8 @@ static void add_endpoint(json_object *o)
         e = &CF.eps[CF.neps++];
         ep_defaults(e);
     }
-    e->origin = cur_origin;
     ep_read(e, o);
+    e->origin = cur_origin;
     if (!e->name) e->name = xasprintf("ep%d", (int)(e - CF.eps) + 1);
     if (!e->url) e->url = xstrdup("http://localhost:8080/v1");
 }
@@ -267,9 +328,13 @@ static void add_mcp(const char *name, json_object *o)
 {
     mcp_conf_t *m = mcp_slot(name);
     if (!m) return;
+    if (moves_away(m->origin, m->url, o, "url")) sl_free(&m->headers);
+    if (moves_away(m->origin, m->command, o, "command")) sl_free(&m->env);
     m->origin = cur_origin;
     m->removed = 0;
     keep_vars = 1;
+    if (jget(o, "env")) sl_free(&m->env);
+    if (jget(o, "headers")) sl_free(&m->headers);
     set_str(&m->type, o, "type");
     set_str(&m->command, o, "command");
     set_list(&m->args, o, "args", 0);
@@ -486,6 +551,7 @@ static int read_file_conf(const char *path, char **err)
         set_str(&CF.search.url, ws, "url");
         set_str(&CF.search.api_key, ws, "api_key");
         const char *env = jstr(ws, "api_key_env");
+        if (env && !sl_has(&search_vars, env)) sl_push(&search_vars, env);
         if (env && getenv(env)) {
             free(CF.search.api_key);
             CF.search.api_key = xstrdup(getenv(env));
@@ -502,6 +568,8 @@ static int read_file_conf(const char *path, char **err)
     json_object_put(root);
     return 0;
 }
+
+static void take_snapshots(void);
 
 static char *user_conf_path(void) { return xasprintf("%s/config.json", config_dir()); }
 
@@ -562,10 +630,14 @@ int conf_load(const char *explicit_path, char **err)
         const char *u = getenv("OPENAI_BASE_URL");
         CF.eps[0].url = xstrdup(u && *u ? u : "http://localhost:8080/v1");
         const char *k = getenv("OPENAI_API_KEY");
-        if (k && *k) CF.eps[0].api_key = xstrdup(k);
+        if (k && *k) {
+            CF.eps[0].api_key = xstrdup(k);
+            CF.eps[0].api_key_env = xstrdup("OPENAI_API_KEY");
+        }
         const char *m = getenv("OPENAI_MODEL");
         if (m && *m) CF.eps[0].model = xstrdup(m);
     }
+    take_snapshots(); /* what a save compares with */
     if (CF.default_ep >= CF.neps) CF.default_ep = 0;
     if (CF.tool_output_max < 2000) CF.tool_output_max = 2000;
     if (CF.max_steps < 0) CF.max_steps = 0;
@@ -638,7 +710,13 @@ static json_object *ep_to_json(const endpoint_t *e)
     json_object_object_add(o, "url", json_object_new_string(e->url ? e->url : ""));
     json_object_object_add(o, "model", json_object_new_string(e->model && *e->model ? e->model : "auto"));
     if (e->api_key_env) json_object_object_add(o, "api_key_env", json_object_new_string(e->api_key_env));
-    else if (e->api_key && *e->api_key) json_object_object_add(o, "api_key", json_object_new_string(e->api_key));
+    else if (e->api_key && *e->api_key) {
+        /* as written ("$KEY") while it still means the same */
+        char *x = e->raw_key ? expand_env(e->raw_key) : NULL;
+        json_object_object_add(o, "api_key",
+                               json_object_new_string(x && !strcmp(x, e->api_key) ? e->raw_key : e->api_key));
+        free(x);
+    }
     if (e->description && *e->description)
         json_object_object_add(o, "description", json_object_new_string(e->description));
     if (e->context_window) json_object_object_add(o, "context_window", json_object_new_int(e->context_window));
@@ -663,6 +741,12 @@ static json_object *ep_to_json(const endpoint_t *e)
         json_object *h = json_object_new_object();
         for (size_t i = 0; i < e->headers.n; i++) {
             char *k = xstrdup(e->headers.v[i]);
+            char *x = e->raw_headers.n == e->headers.n ? expand_env(e->raw_headers.v[i]) : NULL;
+            if (x && !strcmp(x, k)) {
+                free(k);
+                k = xstrdup(e->raw_headers.v[i]);
+            }
+            free(x);
             char *c = strchr(k, ':');
             if (c) {
                 *c = 0;
@@ -843,6 +927,139 @@ static json_object *lsp_to_json(const lsp_conf_t *l)
     return o;
 }
 
+static void snapshot(json_object **at, json_object *now)
+{
+    if (*at) json_object_put(*at);
+    *at = now;
+}
+
+static void set_name(char **at, const char *name)
+{
+    free(*at);
+    *at = xstrdup(name);
+}
+
+static void take_snapshots(void)
+{
+    for (int i = 0; i < CF.neps; i++) snapshot(&CF.eps[i].loaded, ep_to_json(&CF.eps[i]));
+    for (int i = 0; i < CF.nmcps; i++) {
+        snapshot(&CF.mcps[i].loaded, mcp_to_json(&CF.mcps[i]));
+        set_name(&CF.mcps[i].loaded_name, CF.mcps[i].name);
+    }
+    for (int i = 0; i < CF.nlsps; i++) {
+        snapshot(&CF.lsps[i].loaded, lsp_to_json(&CF.lsps[i]));
+        set_name(&CF.lsps[i].loaded_name, CF.lsps[i].name);
+    }
+}
+
+/* what the user changed since "was" goes into the file's own entry: the
+ * rest of it (other keys, "$KEY", what another file said) stays as it is */
+static void merge_entry(json_object *dst, json_object *was, json_object *now)
+{
+    json_object_object_foreach(now, k, v)
+    {
+        json_object *old = was ? jget(was, k) : NULL;
+        if (old && json_object_equal(old, v)) continue;
+        if (!strcmp(k, "url")) json_object_object_del(dst, "base_url"); /* the other spelling */
+        if (!strcmp(k, "api_key")) json_object_object_del(dst, "api_key_env");
+        if (!strcmp(k, "api_key_env")) json_object_object_del(dst, "api_key");
+        if (!strcmp(k, "disabled")) json_object_object_del(dst, "enabled");
+        json_object_object_add(dst, k, json_object_get(v));
+    }
+    if (!was) return;
+    json_object_object_foreach(was, k2, v2)
+    {
+        (void)v2;
+        if (jget(now, k2)) continue;
+        json_object_object_del(dst, k2);
+        if (!strcmp(k2, "disabled")) json_object_object_del(dst, "enabled");
+    }
+}
+
+/* the file's entry called name in a section that maps names to entries;
+ * *sec gets the section it is in */
+static json_object *find_server(json_object *root, const char *const *keys, const char *name, json_object **sec)
+{
+    for (int i = 0; keys[i]; i++) {
+        json_object *s = jget(root, keys[i]), *e;
+        if (!s || !json_object_is_type(s, json_type_object)) continue;
+        e = jget(s, name);
+        if (e && json_object_is_type(e, json_type_object)) {
+            *sec = s;
+            return e;
+        }
+    }
+    return NULL;
+}
+
+/* one MCP or language server in one file; mine: the entry belongs here */
+static void save_server(json_object *root, const char *const *keys, const char *name, const char *loaded_name,
+                        json_object *was, int removed, int mine, int is_new, json_object *now)
+{
+    json_object *sec = NULL;
+    json_object *e = loaded_name ? find_server(root, keys, loaded_name, &sec) : NULL;
+    if (removed) {
+        while (e) { /* it may be in both sections */
+            json_object_object_del(sec, loaded_name);
+            e = find_server(root, keys, loaded_name, &sec);
+        }
+    } else if (e && mine && !is_new) {
+        merge_entry(e, was, now);
+        if (strcmp(name, loaded_name)) {
+            json_object_get(e);
+            json_object_object_del(sec, loaded_name);
+            json_object_object_add(sec, name, e);
+        }
+    } else if (mine) {
+        if (e) json_object_object_del(sec, loaded_name);
+        for (int i = 0; keys[i] && !sec; i++) {
+            sec = jget(root, keys[i]);
+            if (sec && !json_object_is_type(sec, json_type_object)) sec = NULL;
+        }
+        if (!sec) {
+            sec = json_object_new_object();
+            json_object_object_add(root, keys[0], sec);
+        }
+        json_object_object_add(sec, name, json_object_get(now));
+    }
+    json_object_put(now);
+}
+
+static json_object *find_endpoint(json_object *arr, const char *name, size_t *at)
+{
+    for (size_t i = 0; i < json_object_array_length(arr); i++) {
+        json_object *e = json_object_array_get_idx(arr, i);
+        const char *n = jstr(e, "name");
+        char *d = n ? NULL : xasprintf("ep%zu", i + 1); /* the name it got when it was read */
+        int hit = !strcmp(n ? n : d, name);
+        free(d);
+        if (hit) {
+            *at = i;
+            return e;
+        }
+    }
+    return NULL;
+}
+
+/* a key or a credential header written out in an entry */
+static int has_secret(json_object *o)
+{
+    const char *k = jstr(o, "api_key");
+    if (k && *k && !strchr(k, '$')) return 1;
+    json_object *h = jget(o, "headers");
+    if (h && json_object_is_type(h, json_type_object)) {
+        json_object_object_foreach(h, name, v)
+        {
+            const char *s = json_object_get_string(v);
+            if (s && *s && !strchr(s, '$') &&
+                (strcasestr(name, "auth") || strcasestr(name, "key") || strcasestr(name, "token") ||
+                 strcasestr(name, "secret") || strcasestr(name, "cookie")))
+                return 1;
+        }
+    }
+    return 0;
+}
+
 /* rewrite one file: its endpoints (and, for the primary file, the team) */
 static int save_file(const char *path, int origin, int primary, char **err)
 {
@@ -855,39 +1072,36 @@ static int save_file(const char *path, int origin, int primary, char **err)
         *err = xasprintf("%s is not valid JSON; not changed", path);
         return -1;
     }
-    json_object *arr = json_object_new_array();
+    json_object *arr = jget(root, "endpoints");
+    if (!arr || !json_object_is_type(arr, json_type_array)) {
+        arr = json_object_new_array();
+        json_object_object_add(root, "endpoints", arr);
+    }
     for (int i = 0; i < CF.neps; i++) {
         endpoint_t *e = &CF.eps[i];
-        if (e->removed) continue;
-        if (e->origin == origin || (primary && e->origin == EO_NEW)) json_object_array_add(arr, ep_to_json(e));
-    }
-    json_object_object_add(root, "endpoints", arr);
-    /* its MCP servers, under the key the file uses */
-    {
-        const char *key = jget(root, "mcpServers") && !jget(root, "mcp") ? "mcpServers" : "mcp";
-        json_object *ms = json_object_new_object();
-        int any = 0;
-        for (int i = 0; i < CF.nmcps; i++) {
-            mcp_conf_t *m = &CF.mcps[i];
-            if (m->removed || !(m->origin == origin || (primary && m->origin == EO_NEW))) continue;
-            json_object_object_add(ms, m->name, mcp_to_json(m));
-            any = 1;
+        int mine = e->origin == origin || (primary && e->origin == EO_NEW);
+        size_t at = 0;
+        const char *was = e->loaded ? jstr(e->loaded, "name") : NULL;
+        json_object *in = was ? find_endpoint(arr, was, &at) : NULL;
+        if (e->removed) {
+            if (in) json_object_array_del_idx(arr, at, 1);
+        } else if (mine) {
+            json_object *now = ep_to_json(e);
+            if (in) merge_entry(in, e->loaded, now);
+            else json_object_array_add(arr, json_object_get(now));
+            json_object_put(now);
         }
-        if (any || jget(root, key)) json_object_object_add(root, key, ms);
-        else json_object_put(ms);
     }
-    /* its language servers */
-    {
-        json_object *ls = json_object_new_object();
-        int any = 0;
-        for (int i = 0; i < CF.nlsps; i++) {
-            lsp_conf_t *l = &CF.lsps[i];
-            if (l->removed || !(l->origin == origin || (primary && l->origin == EO_NEW))) continue;
-            json_object_object_add(ls, l->name, lsp_to_json(l));
-            any = 1;
-        }
-        if (any || jget(root, "lsp")) json_object_object_add(root, "lsp", ls);
-        else json_object_put(ls);
+    static const char *const mcp_keys[] = {"mcp", "mcpServers", NULL}, *const lsp_keys[] = {"lsp", NULL};
+    for (int i = 0; i < CF.nmcps; i++) {
+        mcp_conf_t *m = &CF.mcps[i];
+        save_server(root, mcp_keys, m->name, m->loaded_name, m->loaded, m->removed,
+                    m->origin == origin || (primary && m->origin == EO_NEW), m->origin == EO_NEW, mcp_to_json(m));
+    }
+    for (int i = 0; i < CF.nlsps; i++) {
+        lsp_conf_t *l = &CF.lsps[i];
+        save_server(root, lsp_keys, l->name, l->loaded_name, l->loaded, l->removed,
+                    l->origin == origin || (primary && l->origin == EO_NEW), l->origin == EO_NEW, lsp_to_json(l));
     }
     if (primary) {
         if (CF.default_ep < CF.neps && !CF.eps[CF.default_ep].removed)
@@ -943,11 +1157,16 @@ static int save_file(const char *path, int origin, int primary, char **err)
     }
     /* keys typed in the settings are stored in the file: only for its owner */
     int has_key = 0;
-    for (int i = 0; i < CF.neps; i++) {
-        endpoint_t *e = &CF.eps[i];
-        if (!e->removed && (e->origin == origin || (primary && e->origin == EO_NEW)) && !e->api_key_env &&
-            e->api_key && *e->api_key)
-            has_key = 1;
+    for (size_t i = 0; i < json_object_array_length(arr); i++)
+        if (has_secret(json_object_array_get_idx(arr, i))) has_key = 1;
+    for (int i = 0; mcp_keys[i]; i++) {
+        json_object *ms = jget(root, mcp_keys[i]);
+        if (!ms || !json_object_is_type(ms, json_type_object)) continue;
+        json_object_object_foreach(ms, name, m)
+        {
+            (void)name;
+            if (has_secret(m)) has_key = 1;
+        }
     }
     const char *out = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_SPACED |
                                                                JSON_C_TO_STRING_NOSLASHESCAPE);
@@ -992,12 +1211,12 @@ int conf_save_team(char **where, char **err)
         /* the global file: its endpoints; the team too when there is no project file */
         int any_global = 0;
         for (int i = 0; i < CF.neps; i++)
-            if (CF.eps[i].origin == EO_GLOBAL) any_global = 1;
+            if (CF.eps[i].origin == EO_GLOBAL || CF.eps[i].removed) any_global = 1;
         /* a deleted global MCP server counts too: the file must lose it */
         for (int i = 0; i < CF.nmcps; i++)
-            if (CF.mcps[i].origin == EO_GLOBAL) any_global = 1;
+            if (CF.mcps[i].origin == EO_GLOBAL || CF.mcps[i].removed) any_global = 1;
         for (int i = 0; i < CF.nlsps; i++)
-            if (CF.lsps[i].origin == EO_GLOBAL) any_global = 1;
+            if (CF.lsps[i].origin == EO_GLOBAL || CF.lsps[i].removed) any_global = 1;
         if (any_global || !prim_is_project) {
             r = save_file(g, EO_GLOBAL, !prim_is_project, err);
             sb_add(&w, g);
@@ -1016,6 +1235,7 @@ int conf_save_team(char **where, char **err)
             if (CF.mcps[i].origin == EO_NEW) CF.mcps[i].origin = to;
         for (int i = 0; i < CF.nlsps; i++)
             if (CF.lsps[i].origin == EO_NEW) CF.lsps[i].origin = to;
+        take_snapshots();
     }
     /* the access lists go to the global (or --config) file only: a project
      * file cannot open more of the disk */

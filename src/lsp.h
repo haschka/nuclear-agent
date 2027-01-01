@@ -44,6 +44,9 @@ int lsp_status(const char *name, int *running, char **err);
 /* stop the servers of that name (NULL: all); they start again when
  * needed. The number stopped */
 int lsp_restart(const char *name);
+/* stop the servers that were started for files below dir (a private copy
+ * of the project that is done with) */
+void lsp_stop_under(const char *dir);
 /* CF.lsps or CF.lsp_auto changed: new definitions; running servers stop */
 void lsp_reconfigure(void);
 

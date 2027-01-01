@@ -132,10 +132,81 @@ static int parse_json_call(const char *p, const char *end, toolcall_t *tc)
     return 1;
 }
 
+static void push_call(toolcall_t **calls, int *ncalls, toolcall_t t)
+{
+    *calls = xrealloc(*calls, sizeof(toolcall_t) * (size_t)(*ncalls + 1));
+    t.id = rand_id("call_");
+    (*calls)[(*ncalls)++] = t;
+}
+
+/* the end of the JSON value at p (after its last byte), or the end of the
+ * text when it is not closed */
+static const char *json_end(const char *p)
+{
+    int depth = 0, str = 0;
+    for (; *p; p++) {
+        if (str) {
+            if (*p == '\\' && p[1]) p++;
+            else if (*p == '"') str = 0;
+        } else if (*p == '"') str = 1;
+        else if (*p == '{' || *p == '[') depth++;
+        else if ((*p == '}' || *p == ']') && --depth <= 0) return p + 1;
+    }
+    return p;
+}
+
+/* Mistral's forms: [TOOL_CALLS]name[ARGS]{...} (also with [CALL_ID]id, or
+ * without [ARGS]), repeated per call, and the older
+ * [TOOL_CALLS][{"name": ..., "arguments": {...}}, ...] */
+static int parse_mistral_calls(const char *p, toolcall_t **calls, int *ncalls)
+{
+    int found = 0;
+    while ((p = strstr(p, "[TOOL_CALLS]"))) {
+        p += 12;
+        while (isspace((unsigned char)*p)) p++;
+        toolcall_t t;
+        if (*p == '[' && p[1 + strspn(p + 1, " \n\t")] == '{') {
+            const char *e = json_end(p);
+            char *body = xstrndup(p, (size_t)(e - p));
+            json_object *arr = jparse(body, NULL);
+            free(body);
+            for (size_t i = 0; arr && json_object_is_type(arr, json_type_array) && i < json_object_array_length(arr); i++) {
+                const char *one = jtext(json_object_array_get_idx(arr, i));
+                memset(&t, 0, sizeof(t));
+                if (parse_json_call(one, one + strlen(one), &t)) push_call(calls, ncalls, t), found++;
+            }
+            if (arr) json_object_put(arr);
+            p = e;
+            continue;
+        }
+        size_t nl = strcspn(p, "[{ \n\t");
+        const char *b = strchr(p, '{'), *again = strstr(p, "[TOOL_CALLS]");
+        if (!nl || !b || (again && b > again)) continue;
+        const char *e = json_end(b);
+        memset(&t, 0, sizeof(t));
+        t.name = xstrndup(p, nl);
+        sb_init(&t.args);
+        sb_addn(&t.args, b, (size_t)(e - b));
+        push_call(calls, ncalls, t);
+        found++;
+        p = e;
+    }
+    return found;
+}
+
 int llm_parse_text_calls(char **content, json_object *tools, toolcall_t **calls, int *ncalls)
 {
     char *c = *content;
     if (!c) return 0;
+    char *mc = strstr(c, "[TOOL_CALLS]");
+    if (mc && !strstr(c, "<tool_call>") && !strstr(c, "<function=")) {
+        int n = parse_mistral_calls(mc, calls, ncalls);
+        if (n) {
+            while (mc > c && isspace((unsigned char)mc[-1])) mc--;
+            *mc = 0;
+        }
+        return n;
+    }
     const char *first = NULL;
     const char *tc = strstr(c, "<tool_call>");
     const char *fc = strstr(c, "<function=");
@@ -164,9 +235,7 @@ int llm_parse_text_calls(char **content, json_object *tools, toolcall_t **calls,
         if (s < blk_end && *s == '{') ok = parse_json_call(s, blk_end, &t);
         else ok = parse_xml_call(s, blk_end, tools, &t);
         if (ok) {
-            *calls = xrealloc(*calls, sizeof(toolcall_t) * (size_t)(*ncalls + 1));
-            t.id = rand_id("call_");
-            (*calls)[(*ncalls)++] = t;
+            push_call(calls, ncalls, t);
             found++;
         }
         /* the next block */
@@ -216,6 +285,8 @@ typedef struct {
     strbuf content;    /* the answer as reported */
     strbuf reasoning;  /* the reasoning as reported */
     int saw_reasoning_field;
+    int mistral_think; /* the open block is [THINK]...[/THINK] */
+    int thought;       /* a thinking block was closed */
     int native_calls;  /* tool_calls deltas seen */
     int done;
     strbuf err;        /* an error object in the stream */
@@ -277,14 +348,16 @@ static void process_content(stream_t *s, int final)
             return;
         }
         if (s->mode == M_THINK) {
-            const char *e = find_n(p, n, "</think>");
+            const char *tag = s->mistral_think ? "[/THINK]" : "</think>"; /* both 8 bytes */
+            const char *e = find_n(p, n, tag);
             if (e) {
                 emit_reasoning(s, p, (size_t)(e - p));
                 s->pos += (size_t)(e - p) + 8;
                 s->mode = M_CONTENT;
+                s->thought = 1;
                 continue;
             }
-            static const char *const t[] = {"</think>", NULL};
+            const char *const t[] = {tag, NULL};
             size_t hb = final ? 0 : holdback(p, n, t);
             emit_reasoning(s, p, n - hb);
             s->pos += n - hb;
@@ -292,11 +365,18 @@ static void process_content(stream_t *s, int final)
         }
         /* M_CONTENT */
         const char *th = !s->content.len && !s->saw_reasoning_field ? find_n(p, n, "<think>") : NULL;
+        const char *mth = !s->content.len && !s->saw_reasoning_field ? find_n(p, n, "[THINK]") : NULL;
+        int mistral = mth && (!th || mth < th);
+        if (mistral) th = mth;
         if (th && !only_space(p, (size_t)(th - p))) th = NULL;
-        const char *eth = !s->saw_reasoning_field ? find_n(p, n, "</think>") : NULL;
+        /* a bare </think> ends a block the template opened; after a block
+         * that was closed it is text (an answer about such tags) */
+        const char *eth = !s->saw_reasoning_field && !s->thought ? find_n(p, n, "</think>") : NULL;
         const char *tc = find_n(p, n, "<tool_call>");
         const char *fc = find_n(p, n, "<function=");
         const char *call = tc && (!fc || tc < fc) ? tc : fc;
+        const char *mc = find_n(p, n, "[TOOL_CALLS]");
+        if (mc && (!call || mc < call)) call = mc;
         if (s->native_calls) call = NULL; /* the server parses: text is text */
         const char *first = NULL;
         int which = 0;
@@ -304,8 +384,9 @@ static void process_content(stream_t *s, int final)
         if (eth && (!first || eth < first)) first = eth, which = 2;
         if (call && (!first || call < first)) first = call, which = 3;
         if (which == 1) {
-            s->pos += (size_t)(th - p) + 7;
+            s->pos += (size_t)(th - p) + 7; /* both tags have 7 bytes */
             s->mode = M_THINK;
+            s->mistral_think = mistral;
             continue;
         }
         if (which == 2) {
@@ -319,6 +400,7 @@ static void process_content(stream_t *s, int final)
             sb_free(&moved);
             if (s->cb->on_replace) s->cb->on_replace(s->cb->ud, "", sb_str(&s->reasoning));
             s->pos += (size_t)(eth - p) + 8;
+            s->thought = 1;
             /* skip the blank line after the block */
             while (s->pos < s->raw.len && s->raw.s[s->pos] == '\n') s->pos++;
             continue;
@@ -330,7 +412,7 @@ static void process_content(stream_t *s, int final)
             s->mode = M_CALLS;
             return;
         }
-        static const char *const tags[] = {"<think>", "</think>", "<tool_call>", "<function=", NULL};
+        static const char *const tags[] = {"<think>", "</think>", "<tool_call>", "<function=", "[THINK]", "[TOOL_CALLS]", NULL};
         size_t hb = final ? 0 : holdback(p, n, tags);
         /* leading blank lines of an answer are noise */
         if (!s->content.len) {
@@ -514,6 +596,42 @@ static int looks_like_overflow(const char *e)
     return r;
 }
 
+/* arguments that are not one JSON object: repaired where that is safe, else
+ * the call is marked and its arguments become {} (the history goes back to
+ * the server, and many chat templates refuse, with a 500 on every later
+ * request, a call whose arguments do not parse). With the token limit
+ * reached, the last call is never repaired: it was cut off. */
+static void check_calls(llm_result *r, int text_form)
+{
+    int limit = r->finish_reason && !strcmp(r->finish_reason, "length");
+    for (int i = 0; i < r->ncalls; i++) {
+        toolcall_t *c = &r->calls[i];
+        int last = i == r->ncalls - 1;
+        if (limit && last && text_form) {
+            /* recovered from text: the parser closed it, its end is unknown */
+            c->bad = TC_CUT;
+        } else {
+            json_object *o = c->args.len ? jparse(c->args.s, NULL) : json_object_new_object();
+            int ok = o && json_object_is_type(o, json_type_object);
+            if (o) json_object_put(o);
+            if (ok) {
+                if (!c->args.len) sb_add(&c->args, "{}");
+                continue;
+            }
+            o = limit && last ? NULL : jparse_lenient(c->args.s);
+            if (o) {
+                sb_clear(&c->args);
+                sb_add(&c->args, jtext(o));
+                json_object_put(o);
+                continue;
+            }
+            c->bad = limit && last ? TC_CUT : TC_INVALID;
+        }
+        sb_clear(&c->args);
+        sb_add(&c->args, "{}");
+    }
+}
+
 int llm_chat(endpoint_t *ep, json_object *messages, json_object *tools, const llm_cb *cb,
              volatile int *cancel, llm_result *out)
 {
@@ -594,7 +712,9 @@ int llm_chat(endpoint_t *ep, json_object *messages, json_object *tools, const ll
 
     if (rc < 0 || h.err) {
         out->error = xstrdup(h.err ? h.err : "request failed");
-        out->retryable = !out->got_output && !(cancel && *cancel);
+        /* also after some output: no tool has run yet, and the partial
+         * answer is not sent again */
+        out->retryable = !(cancel && *cancel);
     } else if (h.status < 200 || h.status >= 300) {
         out->error = error_text(&h);
         out->retryable = h.status == 429 || h.status == 408 || h.status >= 500;
@@ -627,6 +747,14 @@ int llm_chat(endpoint_t *ep, json_object *messages, json_object *tools, const ll
         }
         free(t);
     }
+    /* a stream that ended without [DONE] or a finish_reason was cut off: a
+     * call in it may be half a call, and must not run */
+    int cut = !s.done && !out->finish_reason;
+    if (!out->error && cut && !(cancel && *cancel) && (out->ncalls || s.mode == M_CALLS)) {
+        out->error = xstrdup("the connection ended in the middle of a tool call");
+        out->retryable = 1;
+    }
+    check_calls(out, s.mode == M_CALLS);
     for (int i = 0; i < out->ncalls; i++) {
         if (!out->calls[i].id || !*out->calls[i].id) {
             free(out->calls[i].id);
@@ -763,12 +891,15 @@ int llm_probe(endpoint_t *ep)
     }
     sl_free(&hdr);
     app_lock();
-    /* the old strings stay alive (a small leak per probe): request code
-     * and the UI read them without the lock */
-    ep->detected_model = model;
+    /* replaced strings stay alive: request code and the UI read them without
+     * the lock. So only a new name replaces the old one (several agents may
+     * ask at once), and a failed probe does not take a known name away */
+    if (model && (!ep->detected_model || strcmp(ep->detected_model, model))) ep->detected_model = model;
+    else free(model);
     if (ctx > 0) ep->detected_ctx = (int)ctx;
-    ep->probe_err = err;
-    ep->probed = err ? -1 : 1;
+    if (err && ep->probe_err && !strcmp(err, ep->probe_err)) free(err);
+    else ep->probe_err = err;
+    ep->probed = ep->probe_err ? -1 : 1;
     app_unlock();
     app_wake();
     return err ? -1 : 0;

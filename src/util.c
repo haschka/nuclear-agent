@@ -437,14 +437,22 @@ void wrap_text(const char *text, int w, strlist *out)
 
 /* ---- files and paths --------------------------------------------------- */
 
-char *file_read(const char *path, size_t *len)
+char *file_read(const char *path, size_t *len) { return file_read_max(path, len, 0); }
+
+char *file_read_max(const char *path, size_t *len, size_t max)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    /* a path a model gave (max): opening a FIFO would wait for a writer */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | (max ? O_NONBLOCK : 0));
     if (fd < 0) return NULL;
     struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+    if (fstat(fd, &st) == 0 && (S_ISDIR(st.st_mode) || (max && !S_ISREG(st.st_mode)))) {
         close(fd);
-        errno = EISDIR;
+        errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        return NULL;
+    }
+    if (max && st.st_size > (off_t)max) {
+        close(fd);
+        errno = EFBIG;
         return NULL;
     }
     strbuf b;
@@ -462,6 +470,12 @@ char *file_read(const char *path, size_t *len)
         }
         if (n == 0) break;
         sb_addn(&b, buf, (size_t)n);
+        if (max && b.len > max) { /* it grew, or has no size (/proc) */
+            close(fd);
+            sb_free(&b);
+            errno = EFBIG;
+            return NULL;
+        }
     }
     close(fd);
     if (len) *len = b.len;
@@ -508,8 +522,11 @@ int file_write(const char *path, const char *data, size_t len)
     /* a symlink is written through, not replaced */
     char *real = existed ? realpath(path, NULL) : NULL;
     const char *target = real ? real : path;
-    char *tmp = xasprintf("%s.na-tmp-%d", target, (int)getpid());
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    /* a name of its own per write: two agents may write one file at once */
+    char *id = rand_id("");
+    char *tmp = xasprintf("%s.na-tmp-%s", target, id);
+    free(id);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) {
         int e = errno;
         free(tmp);
@@ -791,7 +808,35 @@ static int split_segs(char *s, char **out, int max)
     return n;
 }
 
+static int glob_match1(const char *pat, const char *path);
+
 int glob_match(const char *pat, const char *path)
+{
+    /* an alternative with a / spans segments: expand it first */
+    const char *ob = strchr(pat, '{'), *cb = NULL;
+    int depth = 0;
+    for (const char *p = ob; p && *p && !cb; p++) {
+        if (*p == '{') depth++;
+        else if (*p == '}' && --depth == 0) cb = p;
+    }
+    if (!cb || !memchr(ob, '/', (size_t)(cb - ob))) return glob_match1(pat, path);
+    const char *s = ob + 1;
+    depth = 0;
+    for (const char *p = s; p <= cb; p++) {
+        if (*p == '{') depth++;
+        else if (*p == '}' && p < cb) depth--;
+        else if ((*p == ',' && !depth) || p == cb) {
+            char *one = xasprintf("%.*s%.*s%s", (int)(ob - pat), pat, (int)(p - s), s, cb + 1);
+            int ok = glob_match(one, path);
+            free(one);
+            if (ok) return 1;
+            s = p + 1;
+        }
+    }
+    return 0;
+}
+
+static int glob_match1(const char *pat, const char *path)
 {
     if (!strchr(pat, '/') && strncmp(pat, "**", 2)) {
         /* base name only: "*.c", "{a,b}.h" */
@@ -963,7 +1008,7 @@ int jbool(json_object *o, const char *key, int def)
 
 json_object *jparse(const char *s, char **err)
 {
-    json_tokener *tok = json_tokener_new();
+    json_tokener *tok = json_tokener_new_ex(200);
     /* with the NUL: a bare number at the end is complete */
     json_object *o = json_tokener_parse_ex(tok, s, (int)strlen(s) + 1);
     enum json_tokener_error e = json_tokener_get_error(tok);
@@ -1006,7 +1051,7 @@ json_object *jparse_lenient(const char *s)
     /* the first complete value, ignoring what follows */
     char *start = strchr(t, '{');
     if (start) {
-        json_tokener *tok = json_tokener_new();
+        json_tokener *tok = json_tokener_new_ex(200);
         o = json_tokener_parse_ex(tok, start, (int)strlen(start));
         if (json_tokener_get_error(tok) != json_tokener_success) {
             if (o) json_object_put(o);
@@ -1031,9 +1076,12 @@ json_object *jparse_lenient(const char *s)
                 else if ((*p == '{' || *p == '[') && sp < 255) stack[sp++] = *p;
                 else if ((*p == '}' || *p == ']') && sp) sp--;
             }
-            if (in_str) sb_addc(&b, '"');
-            while (sp) sb_addc(&b, stack[--sp] == '{' ? '}' : ']');
-            o = jparse(b.s, NULL);
+            /* only brackets are closed: a string cut in the middle is lost
+             * text (half a file for write), never a value */
+            if (!in_str) {
+                while (sp) sb_addc(&b, stack[--sp] == '{' ? '}' : ']');
+                o = jparse(b.s, NULL);
+            }
             sb_free(&b);
         }
     }
@@ -1167,11 +1215,26 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
         input = NULL;
     }
     long long start = now_ms();
-    int killed = 0;
-    long long kill_t = 0;
+    int killed = 0, eof = 0, reaped = 0, st = 0;
+    long long kill_t = 0, end_t = 0;
     for (;;) {
-        struct pollfd pf[2] = {{out[0], POLLIN, 0}, {input ? in[1] : -1, POLLOUT, 0}};
-        int pr = poll(pf, 2, 100);
+        /* its end is looked for here, where timeout, cancel and detach work:
+         * it may close its output and run on ("exec >/dev/null"), or end
+         * while a child it left behind ("server &") keeps the pipe open */
+        if (!reaped) {
+            pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid || (w < 0 && errno != EINTR)) {
+                reaped = 1;
+                end_t = now_ms();
+            }
+        }
+        if (reaped && eof) break;
+        if (reaped && now_ms() - end_t > (killed ? 2000 : 300)) { /* what it wrote has arrived */
+            r->left = 1;
+            break;
+        }
+        struct pollfd pf[2] = {{eof ? -1 : out[0], POLLIN, 0}, {input ? in[1] : -1, POLLOUT, 0}};
+        int pr = poll(pf, 2, eof || reaped ? 20 : 100);
         if (pr < 0 && errno != EINTR) break;
         if (pf[1].revents & (POLLOUT | POLLERR | POLLHUP)) {
             ssize_t n = write(in[1], input + in_off, in_len - in_off);
@@ -1185,7 +1248,10 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
         if (pf[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             char buf[16384];
             ssize_t n = read(out[0], buf, sizeof(buf));
-            if (n == 0) break;
+            if (n == 0) {
+                eof = 1;
+                continue;
+            }
             if (n > 0) {
                 if (on_out) on_out(ud, buf, (size_t)n);
                 if (!max_out || b.len < max_out) {
@@ -1200,7 +1266,7 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
                 }
             }
         }
-        if (!killed && detach && *detach) {
+        if (!killed && !reaped && detach && *detach) {
             /* handed over running: no wait, the group lives on */
             if (input) close(in[1]);
             r->detached = 1;
@@ -1212,12 +1278,12 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
             r->len = strlen(clean);
             return 0;
         }
-        if (!killed && cancel && *cancel) {
+        if (!killed && !reaped && cancel && *cancel) {
             r->cancelled = 1;
             kill(-pid, SIGTERM);
             killed = 1;
             start = now_ms() - (timeout_ms > 0 ? timeout_ms : 0);
-        } else if (!killed && timeout_ms > 0 && now_ms() - start > timeout_ms) {
+        } else if (!killed && !reaped && timeout_ms > 0 && now_ms() - start > timeout_ms) {
             r->timed_out = 1;
             kill(-pid, SIGTERM);
             killed = 1;
@@ -1235,8 +1301,7 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
     }
     if (input) close(in[1]);
     close(out[0]);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    while (!reaped && waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     /* children that are left in the group (a background job of a shell
      * command) would keep running: end them */
     kill(-pid, SIGKILL);
@@ -1246,6 +1311,34 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
     r->out = clean;
     r->len = strlen(clean);
     return 0;
+}
+
+int fd_write_all(int fd, const char *p, size_t n, int stall_ms, int (*stop)(void *), void *ud, size_t *done)
+{
+    size_t off = 0;
+    long long last = now_ms();
+    int e = 0;
+    while (off < n && !e) {
+        ssize_t w = write(fd, p + off, n - off);
+        if (w > 0) {
+            off += (size_t)w;
+            last = now_ms();
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else if (w < 0 && errno != EAGAIN) {
+            e = errno;
+        } else if (stop && stop(ud)) {
+            e = ECANCELED;
+        } else if (now_ms() - last > stall_ms) {
+            e = ETIMEDOUT;
+        } else {
+            struct pollfd pf = {fd, POLLOUT, 0};
+            poll(&pf, 1, 100);
+        }
+    }
+    if (done) *done = off;
+    errno = e;
+    return e ? -1 : 0;
 }
 
 void proc_detach_tty(void)

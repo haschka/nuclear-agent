@@ -449,29 +449,24 @@ static void cv_wait(int ms)
 static int send_json(srv_t *s, json_object *msg)
 {
     const char *js = jtext(msg);
-    size_t n = strlen(js);
-    char hdr[64];
-    int hl = snprintf(hdr, sizeof(hdr), "Content-Length: %zu\r\n\r\n", n);
+    char *all = xasprintf("Content-Length: %zu\r\n\r\n%s", strlen(js), js);
     int ok = 0;
+    size_t done = 0;
     pthread_mutex_lock(&s->wmu);
     if (s->wfd >= 0) {
-        ok = 1;
-        const char *parts[2] = {hdr, js};
-        size_t lens[2] = {(size_t)hl, n};
-        for (int k = 0; k < 2 && ok; k++) {
-            size_t off = 0;
-            while (off < lens[k]) {
-                ssize_t w = write(s->wfd, parts[k] + off, lens[k] - off);
-                if (w < 0) {
-                    if (errno == EINTR) continue;
-                    ok = 0;
-                    break;
-                }
-                off += (size_t)w;
-            }
+        /* a server that does not read must not hold up the agent, nor the UI
+         * that stops the server */
+        ok = fd_write_all(s->wfd, all, strlen(all), 5000, NULL, NULL, &done) == 0;
+        if (!ok && done) {
+            /* half a message: nothing after it can be understood */
+            close(s->wfd);
+            s->wfd = -1;
+            logmsg("lsp: %s does not read its input; stopped", s->def->name);
+            if (s->pid > 0) kill(-s->pid, SIGKILL);
         }
     }
     pthread_mutex_unlock(&s->wmu);
+    free(all);
     return ok ? 0 : -1;
 }
 
@@ -810,6 +805,7 @@ static int srv_start(srv_t *s, char **err)
     close(in[0]);
     close(out[1]);
     if (lf >= 0) close(lf);
+    fcntl(in[1], F_SETFL, O_NONBLOCK); /* see send_json */
     pthread_mutex_lock(&L);
     s->pid = pid;
     s->wfd = in[1];
@@ -914,6 +910,18 @@ static void srv_stop(srv_t *s)
     app_wake();
 }
 
+/* retired servers stay allocated, a tool may still hold one; the list keeps
+ * them reachable (under L) */
+static srv_t **graveyard;
+static int ngrave;
+
+static void bury(srv_t *s)
+{
+    s->retired = 1;
+    graveyard = xrealloc(graveyard, sizeof(*graveyard) * (size_t)(ngrave + 1));
+    graveyard[ngrave++] = s;
+}
+
 /* the running server for a file, starting it if needed; NULL with *err */
 static srv_t *srv_for(const char *path, char **err)
 {
@@ -975,9 +983,16 @@ static srv_t *srv_for(const char *path, char **err)
     }
     pthread_mutex_lock(&L);
     s->state = S_READY;
+    int retired = s->retired;
     pthread_cond_broadcast(&CV);
     pthread_mutex_unlock(&L);
     app_wake();
+    if (retired) {
+        /* dropped by lsp_reconfigure while it started: no list holds it */
+        srv_stop(s);
+        if (err) *err = xstrdup("the language servers were just reconfigured; try again");
+        return NULL;
+    }
     return s;
 }
 
@@ -1062,7 +1077,7 @@ static int doc_sync(srv_t *s, const char *path, int force, char **err)
         free(clean);
     }
     free(uri);
-    return open_now;
+    return open_now ? 1 : change ? 2 : 0;
 }
 
 /* ======================================================================
@@ -2010,7 +2025,7 @@ static int t_diagnostics(toolctx_t *c, json_object *args, tool_t *t)
             free(path);
             return -1;
         }
-        /* fresh results when the file was just opened or nothing is known */
+        /* fresh results when the file was just opened or changed, or nothing is known */
         int fresh = 0;
         json_object *dg = diag_wait(s, uri, (opened || !have) ? seq : -1, 5000, &fresh, c->cancel);
         char *pp = pretty(path);
@@ -2310,6 +2325,28 @@ int lsp_restart(const char *name)
     return n;
 }
 
+void lsp_stop_under(const char *dir)
+{
+    srv_t **old = NULL;
+    int n = 0;
+    size_t dl = strlen(dir);
+    pthread_mutex_lock(&L);
+    for (int i = 0; i < nsrvs;) {
+        if (strncmp(srvs[i]->root, dir, dl) || (srvs[i]->root[dl] != '/' && srvs[i]->root[dl])) {
+            i++;
+            continue;
+        }
+        old = xrealloc(old, sizeof(*old) * (size_t)(n + 1));
+        old[n++] = srvs[i];
+        bury(srvs[i]);
+        memmove(&srvs[i], &srvs[i + 1], sizeof(*srvs) * (size_t)(nsrvs - i - 1));
+        nsrvs--;
+    }
+    pthread_mutex_unlock(&L);
+    for (int i = 0; i < n; i++) srv_stop(old[i]);
+    free(old);
+}
+
 void lsp_reconfigure(void)
 {
     lsp_init();
@@ -2322,7 +2359,7 @@ void lsp_reconfigure(void)
     n = nsrvs;
     srvs = NULL;
     nsrvs = 0;
-    for (int i = 0; i < n; i++) old[i]->retired = 1;
+    for (int i = 0; i < n; i++) bury(old[i]);
     __atomic_store_n(&DS, build_defs(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&L);
     for (int i = 0; i < n; i++) srv_stop(old[i]);

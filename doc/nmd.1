@@ -1,0 +1,74 @@
+.TH NMD 1 "January 2027" "nuclear-agent 0.1.0" "User Commands"
+.SH NAME
+nmd \- a Markdown reader for the terminal
+.SH SYNOPSIS
+.B nmd
+[\fIoptions\fR] [\fIfile\fR | \fIdirectory\fR | \fB\-\fR]
+.SH DESCRIPTION
+.B nmd
+shows Markdown with the renderer and the colours of
+.BR nuclear-agent (1):
+headings, lists, tables, quotes, links and code with syntax colours. Text that
+fits on the screen is printed and stays in the scrollback; longer text opens in
+a pager. When the output is not a terminal it writes plain text. Without a file
+it reads standard input, or, on a terminal, lists the Markdown files below the
+current directory. Files that are not Markdown are shown as source code.
+.SH OPTIONS
+.TP
+.BR \-p ", " \-\-pager
+Always use the pager.
+.TP
+.BR \-n ", " \-\-no\-pager
+Always print.
+.TP
+.BR \-w ", " \-\-width " \fIN\fR"
+Text width. The default is the screen, at most 100 columns; 0 means no limit.
+.TP
+.BR \-c ", " \-\-color " \fIWHEN\fR"
+.BR auto ", " always " or " never .
+.TP
+.BR \-l ", " \-\-lang " \fILANG\fR"
+Show the input as source code in this language.
+.TP
+.B \-\-ascii
+No line drawing characters.
+.TP
+.B \-\-no\-mouse
+Leave the mouse to the terminal.
+.TP
+.BR \-h ", " \-\-help ", " \-V ", " \-\-version
+Help, and the version.
+.SH KEYS
+.TP
+.BR space ", " b ", " d ", " u ", " j ", " k ", arrows"
+Move by a page, half a page, a line.
+.TP
+.BR g ", " G
+To the start, to the end.
+.TP
+.BR ] ", " [
+To the next and the previous heading.
+.TP
+.B t
+The table of contents.
+.TP
+.BR / ", " n ", " N
+Search; the next and the previous match.
+.TP
+.B r
+Read the file again (this also happens by itself when it changes).
+.TP
+.B q
+Quit.
+.PP
+Dragging with the mouse copies the text to the primary selection.
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+No colours in printed text.
+.TP
+.B NA_DEPTH
+.BR truecolor ", " 256 " or " 16 :
+the colours the terminal has, when they are not detected.
+.SH SEE ALSO
+.BR nuclear-agent (1)

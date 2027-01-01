@@ -25,6 +25,9 @@ jobs:
         run: |
           ./nuclear-agent --version
           ./nuclear-agent --help >/dev/null
+          ./nmd README.md >/dev/null
+      - name: Tests
+        run: make check || { cat tests/*.log; exit 1; }
       - name: Distribution
         if: matrix.cc == 'gcc'
         run: make distcheck

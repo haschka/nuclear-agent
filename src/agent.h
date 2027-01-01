@@ -28,7 +28,9 @@ typedef struct {
     char *name;
     strbuf args; /* JSON text (grows while it streams) */
     int ntok;    /* stream chunks received for it (hidden token counter) */
+    int bad;    /* TC_*: must not run (set by llm_chat) */
 } toolcall_t;
+enum { TC_CUT = 1 /* cut off at the token limit */, TC_INVALID /* the arguments are no JSON object */ };
 
 enum { R_SYSTEM = 0, R_USER, R_ASSISTANT, R_TOOL, R_NOTE /* UI only, never sent */ };
 
@@ -129,7 +131,7 @@ typedef struct agent {
     int hidden_tok;      /* of those, not shown (tool arguments) */
     long long stream_t0; /* first chunk of the current response (monotonic) */
     long long req_t0;    /* when the current request was sent (monotonic) */
-    long long alive_ms;  /* last byte from the server (monotonic) */
+    _Atomic long long alive_ms;  /* last byte from the server (monotonic) */
     double tps;          /* tokens per second of the last response */
     int steps;           /* model calls in the current turn */
     /* control */
@@ -197,7 +199,7 @@ typedef struct {
     perm_req_t *perms;   /* pending questions, oldest first */
     perm_req_t *perms_dead; /* answered or abandoned, freed by the UI (perm_reap) */
     strlist session_allowed; /* patterns allowed for this session */
-    int busy;            /* a turn is running (any agent) */
+    _Atomic int busy;            /* a turn is running (any agent) */
     long long tok_total;
     int wake_fd[2];
     pthread_mutex_t lock;
@@ -303,6 +305,8 @@ int perm_pattern_match(const strlist *pats, const char *tool, const char *subjec
 
 /* ---- sessions (session.c) ---------------------------------------------- */
 int session_save(void);                 /* the main conversation, 0 ok */
+void session_save_soon(void);           /* during a turn, unless it was saved a moment ago: a crash or
+                                           power cut must not lose the turn */
 int session_load(const char *id, char **err);
 /* most recent first: ids and titles */
 void session_list(strlist *ids, strlist *titles, strlist *dates);

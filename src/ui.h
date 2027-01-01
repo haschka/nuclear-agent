@@ -32,6 +32,11 @@ enum {
 int sty(int slot);
 /* the foreground and attributes of slot on the background of bgslot */
 int sty_on(int slot, int bgslot);
+/* the same style as an escape sequence, for output without curses (the
+ * reader's print mode): bgslot 0 for the slot's own background, fx FX_* */
+enum { UI_PLAIN = 0, UI_ANSI16, UI_ANSI256, UI_TRUECOLOR };
+int ui_ansi_level(void); /* what $TERM, $COLORTERM and $NA_DEPTH allow */
+void ui_sgr(strbuf *b, int slot, int bgslot, int fx, int level);
 /* curses attributes for span effects (FX_* in render.h) */
 int fx_attr(int fx);
 
@@ -41,6 +46,8 @@ typedef struct {
         *ell, *bullet, *arrow, *check, *cross, *hbar, *quote, *fold_open, *fold_closed;
 } glyphs_t;
 extern glyphs_t G;
+/* set the glyphs without curses (ui_init does it otherwise) */
+void ui_glyphs(int ascii);
 /* spinner frame for animations (t in ms) */
 const char *spinner(long long t);
 
@@ -111,6 +118,8 @@ void ui_end(void);
 void ui_suspend(void);
 void ui_resume(void);
 void ui_force_full_redraw(void);
+/* the user's locale, with UTF-8 and numbers as in C: first thing in main */
+void ui_locale(void);
 void ui_mouse_enable(int on);
 int ui_mouse_is_on(void);
 

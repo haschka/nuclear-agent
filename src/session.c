@@ -8,6 +8,7 @@
 #include "agent.h"
 
 #include <dirent.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,7 @@ static json_object *msg_json(const msg_t *m)
     if (m->hidden) json_object_object_add(o, "hidden", json_object_new_boolean(1));
     if (m->midturn) json_object_object_add(o, "midturn", json_object_new_boolean(1));
     if (m->archived) json_object_object_add(o, "archived", json_object_new_boolean(1));
+    if (m->masked) json_object_object_add(o, "masked", json_object_new_boolean(1));
     if (m->note_slot) json_object_object_add(o, "note_slot", json_object_new_int(m->note_slot));
     json_object_object_add(o, "t", json_object_new_int64(m->t_start));
     if (m->nimages) {
@@ -109,6 +111,7 @@ static msg_t *msg_from(json_object *o)
     m->hidden = jbool(o, "hidden", 0);
     m->midturn = jbool(o, "midturn", 0);
     m->archived = jbool(o, "archived", 0);
+    m->masked = jbool(o, "masked", 0);
     m->note_slot = (int)jint(o, "note_slot", 0);
     m->t_start = jint(o, "t", 0);
     json_object *im = jget(o, "images");
@@ -163,7 +166,7 @@ int session_save(void)
     app_unlock();
     int rc = 0;
     if (any_user) {
-        char *dir = sessions_dir();
+        char *dir = sessions_dir(); /* below data_dir(), which only the user can enter */
         char *p = xasprintf("%s/%s.json", dir, id);
         const char *txt = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE);
         rc = file_write(p, txt, strlen(txt));
@@ -174,6 +177,26 @@ int session_save(void)
     free(id);
     json_object_put(root);
     return rc;
+}
+
+#define INTERRUPTED "(interrupted: the program ended before this call had a result)"
+
+/* the calls of am that have no result get one: every call needs exactly
+ * one, or the server refuses the conversation */
+static void close_calls(agent_t *a, msg_t *am, char **have)
+{
+    for (int c = 0; am && c < am->ncalls; c++) {
+        if ((*have)[c]) continue;
+        msg_t *m = msg_new(R_TOOL);
+        m->call_id = am->calls[c].id ? xstrdup(am->calls[c].id) : NULL;
+        m->tool_name = am->calls[c].name ? xstrdup(am->calls[c].name) : NULL;
+        m->status = TS_CANCELLED;
+        m->archived = am->archived;
+        sb_add(&m->content, INTERRUPTED);
+        agent_push(a, m);
+    }
+    free(*have);
+    *have = NULL;
 }
 
 int session_load(const char *id, char **err)
@@ -194,11 +217,20 @@ int session_load(const char *id, char **err)
         *err = xasprintf("session %s is damaged", id);
         return -1;
     }
-    agent_t *a = A.main;
     json_object *msgs = jget(root, "messages");
+    if (!json_object_is_type(root, json_type_object) || (msgs && !json_object_is_type(msgs, json_type_array))) {
+        json_object_put(root);
+        *err = xasprintf("session %s is damaged", id);
+        return -1;
+    }
+    agent_t *a = A.main;
     app_lock();
     free(A.session_id);
-    A.session_id = xstrdup(jstr(root, "id") ? jstr(root, "id") : id);
+    /* it becomes a file name: an id of ours or none (a new one is made) */
+    const char *sid = jstr(root, "id");
+    if (!sid && !strchr(id, '/')) sid = id;
+    size_t ok = sid ? strspn(sid, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") : 0;
+    A.session_id = ok && !sid[ok] && ok < 100 ? xstrdup(sid) : NULL;
     free(A.title);
     A.title = jstr(root, "title") ? xstrdup(jstr(root, "title")) : NULL;
     const char *ep = jstr(root, "endpoint");
@@ -208,10 +240,55 @@ int session_load(const char *id, char **err)
     /* the old messages stay allocated (the UI may hold them); start over */
     a->n = 0;
     app_unlock();
-    for (size_t i = 0; msgs && i < json_object_array_length(msgs); i++)
-        agent_push(a, msg_from(json_object_array_get_idx(msgs, i)));
+    size_t n = msgs ? json_object_array_length(msgs) : 0;
+    msg_t *am = NULL; /* the last answer with calls, and which have a result */
+    char *have = NULL;
+    for (size_t i = 0; i < n; i++) {
+        json_object *o = json_object_array_get_idx(msgs, i);
+        int role = o && json_object_is_type(o, json_type_object) ? (int)jint(o, "role", -1) : -1;
+        if (role <= R_SYSTEM || role > R_NOTE) continue;
+        msg_t *m = msg_from(o);
+        if (role == R_TOOL) {
+            int k = am ? am->ncalls : 0;
+            for (int c = 0; c < (am ? am->ncalls : 0) && k == am->ncalls; c++)
+                if (!have[c] && am->calls[c].id && m->call_id && !strcmp(am->calls[c].id, m->call_id)) k = c;
+            if (!am || k == am->ncalls) { /* a result without its call: servers refuse it */
+                msg_free(m);
+                continue;
+            }
+            have[k] = 1;
+            if (m->status < TS_OK) {
+                m->status = TS_CANCELLED;
+                if (!m->content.len) sb_add(&m->content, INTERRUPTED);
+            }
+        } else if (role != R_NOTE) {
+            close_calls(a, am, &have);
+            am = NULL;
+            if (role == R_ASSISTANT && m->ncalls) {
+                am = m;
+                have = xcalloc((size_t)m->ncalls, 1);
+            }
+        }
+        agent_push(a, m);
+    }
+    close_calls(a, am, &have);
     json_object_put(root);
     return 0;
+}
+
+void session_save_soon(void)
+{
+    /* a long one takes a while to write: at most a small part of the time */
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    static long long next;
+    if (pthread_mutex_trylock(&m)) return;
+    long long t = now_ms();
+    if (t >= next) {
+        session_save();
+        long long d = now_ms() - t;
+        next = now_ms() + NA_MAX(3000, 50 * d);
+    }
+    pthread_mutex_unlock(&m);
 }
 
 typedef struct {

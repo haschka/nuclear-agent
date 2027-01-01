@@ -277,8 +277,65 @@ int fx_attr(int fx)
     if (fx & FX_ITALIC) a |= A_ITALIC;
     if (fx & FX_UNDERLINE) a |= A_UNDERLINE;
     if (fx & FX_REVERSE) a |= A_REVERSE;
-    if (fx & FX_DIM) a |= A_DIM;
+    if (fx & (FX_DIM | FX_STRIKE)) a |= A_DIM; /* curses cannot strike */
     return a;
+}
+
+/* ---- the palette without curses ----------------------------------------- */
+
+int ui_ansi_level(void)
+{
+    const char *term = getenv("TERM"), *ct = getenv("COLORTERM"), *want = getenv("NA_DEPTH");
+    if (!term || !*term || !strcmp(term, "dumb")) return UI_PLAIN;
+    if (want && !strcmp(want, "16")) return UI_ANSI16;
+    if (want && !strcmp(want, "256")) return UI_ANSI256;
+    if (want && (str_ieq(want, "truecolor") || str_ieq(want, "24bit"))) return UI_TRUECOLOR;
+    if ((ct && (strstr(ct, "truecolor") || strstr(ct, "24bit"))) || strstr(term, "direct")) return UI_TRUECOLOR;
+    if (!strncmp(term, "xterm", 5) || strstr(term, "256")) return UI_ANSI256;
+    return UI_ANSI16;
+}
+
+static void sgr_color(strbuf *b, const char *name, int is_bg, int level)
+{
+    const token_t *t = NULL;
+    for (size_t i = 0; i < ARRAY_LEN(tokens); i++)
+        if (!strcmp(tokens[i].name, name)) t = &tokens[i];
+    if (!t) return;
+    const char *nt = getenv("NA_THEME");
+    if (level == UI_ANSI16 || (nt && str_ieq(nt, "terminal"))) {
+        if (is_bg && (!strcmp(name, "code") || !strcmp(name, "addbg") || !strcmp(name, "delbg"))) return;
+        sb_printf(b, ";%d", (t->ansi < 8 ? 30 + t->ansi : 82 + t->ansi) + (is_bg ? 10 : 0));
+    } else if (level == UI_ANSI256) {
+        sb_printf(b, ";%d;5;%d", is_bg ? 48 : 38, t->c256);
+    } else {
+        sb_printf(b, ";%d;2;%d;%d;%d", is_bg ? 48 : 38, t->rgb >> 16 & 255, t->rgb >> 8 & 255, t->rgb & 255);
+    }
+}
+
+void ui_sgr(strbuf *b, int slot, int bgslot, int fx, int level)
+{
+    if (level == UI_PLAIN) return;
+    sb_add(b, "\033[0");
+    for (size_t i = 0; i < ARRAY_LEN(color_defs); i++) {
+        int is_slot = color_defs[i].slot == slot, is_bg = color_defs[i].slot == (bgslot > 0 ? bgslot : slot);
+        if (!is_slot && !is_bg) continue;
+        char *dup = xstrdup(color_defs[i].def), *save = NULL;
+        int ncol = 0;
+        for (char *w = strtok_r(dup, " ", &save); w; w = strtok_r(NULL, " ", &save)) {
+            if (!strcmp(w, "bold")) fx |= is_slot ? FX_BOLD : 0;
+            else if (!strcmp(w, "underline")) fx |= is_slot ? FX_UNDERLINE : 0;
+            else {
+                if (*w == '$' && (ncol ? is_bg : is_slot)) sgr_color(b, w + 1, ncol, level);
+                ncol++;
+            }
+        }
+        free(dup);
+    }
+    static const struct { int fx, code; } at[] = {{FX_BOLD, 1}, {FX_DIM, 2}, {FX_ITALIC, 3},
+                                                  {FX_UNDERLINE, 4}, {FX_REVERSE, 7}, {FX_STRIKE, 9}};
+    for (size_t i = 0; i < ARRAY_LEN(at); i++)
+        if (fx & at[i].fx) sb_printf(b, ";%d", at[i].code);
+    sb_addc(b, 'm');
 }
 
 /* ---- glyphs ------------------------------------------------------------ */
@@ -291,6 +348,8 @@ static const glyphs_t glyphs_unicode = {
 static const glyphs_t glyphs_ascii = {
     "-", "|", "+", "+", "+", "+", "+", "+", "+", "+", ">", "*", "o", "-", "#", "..",
     "*", ">", "+", "x", "-", "|", "v", ">"};
+
+void ui_glyphs(int ascii) { G = ascii ? glyphs_ascii : glyphs_unicode; }
 
 const char *spinner(long long t)
 {
@@ -848,6 +907,15 @@ char *ui_paste_primary(void)
  * lifecycle
  * ====================================================================== */
 
+void ui_locale(void)
+{
+    setlocale(LC_ALL, "");
+    /* LANG=C: the text is UTF-8 all the same */
+    if (MB_CUR_MAX == 1 && !setlocale(LC_CTYPE, "C.UTF-8")) setlocale(LC_CTYPE, "en_US.UTF-8");
+    /* "0.7" in the configuration and the settings, also where people write 0,7 */
+    setlocale(LC_NUMERIC, "C");
+}
+
 void ui_mouse_enable(int on)
 {
     if (on) {
@@ -896,7 +964,7 @@ static int want_mouse;
 
 void ui_init(int ascii, int mouse)
 {
-    setlocale(LC_ALL, "");
+    ui_locale();
     const char *th = getenv("NA_THEME");
     theme_terminal = th && str_ieq(th, "terminal");
     G = (ascii || MB_CUR_MAX == 1) ? glyphs_ascii : glyphs_unicode;

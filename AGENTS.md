@@ -13,8 +13,11 @@ author's hoopoe / iame / tissbook look and keys.
 
 Autotools: `./autogen.sh && ./configure && make` (ncursesw, json-c, libcurl,
 pthreads via pkg-config); new source files go into `Makefile.am`;
-`make distcheck` checks the tarball. No test suite;
-verify headless with print mode against a server:
+`make distcheck` checks the tarball. `make check` runs `tests/unit.c` (edits,
+command rules, sandbox, configuration, sessions, rendering) and `tests/modes.py`
+(the program against a fake model and MCP server; one scenario:
+`tests/modes.py ./nuclear-agent overflow`). A fixed fault gets a check there.
+With a real model, verify headless with print mode against a server:
 
 ```sh
 OPENAI_BASE_URL=http://127.0.0.1:8080/v1 ./nuclear-agent --config /dev/null --trust -p --yolo --no-mcp "..."
@@ -47,6 +50,7 @@ $(pkg-config --cflags ncursesw json-c libcurl) src/*.c -o na-asan $(pkg-config
 | `session.c` | saved sessions |
 | `net.c/h` | libcurl requests and streams, SSE parser |
 | `diff.c/h` | Myers line diff |
+| `reader/nmd.c` | `nmd`, the Markdown reader: a program of its own that links `render.c`, `ui.c` and `util.c` |
 | `util.c/h` | `x*` allocators (abort on OOM, never check NULL), strbuf, strlist, UTF-8, files, paths, JSON helpers, `proc_run` |
 
 ### Threads
@@ -67,7 +71,14 @@ archives them (`msg->archived`) instead.
 - Tools resolve paths with `tool_path_access()` (access check; isolated
   ensemble workers map the project into their copy) and call
   `tool_confirm()` before changing anything. Commands the model runs go
-  through `access_sandbox()`.
+  through `access_sandbox()`; programs it wrote that we run (check scripts, a
+  test command in a candidate's copy) through `access_run()`.
+- Text shown for approval goes through `reveal()`: nothing a terminal would
+  swallow may be missing from it.
+- Writes to a child's stdin use `fd_write_all()`: a server that does not read
+  must not block the agent or the UI.
+- A save of the configuration writes only what changed (`merge_entry`): values
+  of one file, or of a `$VARIABLE`, never end up in another.
 - No default timeouts on model requests: slow engines may be silent for
   minutes while they read a prompt.
 

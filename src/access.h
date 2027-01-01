@@ -34,6 +34,11 @@ void access_grant(const char *dir, int write, int save);
 /* the sandbox for a's shell commands, NULL when none can be made (the
  * caller then asks before every command) */
 sandbox_t *access_sandbox(agent_t *a);
+/* run a program that a model wrote or chose (check scripts, test commands,
+ * git in its directory) in dir, in a sandbox where only dir and /tmp can
+ * be changed; like proc_run */
+int access_run(const char *dir, const char *const argv[], int timeout_s, size_t max_out, volatile int *cancel,
+               proc_result *r);
 /* registers the request_access tool */
 void access_register_tools(void);
 

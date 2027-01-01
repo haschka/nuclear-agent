@@ -37,6 +37,9 @@ typedef struct endpoint {
     int idle_timeout_s;    /* 0 = wait forever for the next byte (slow prefill) */
     json_object *extra;    /* merged into every request body */
     strlist headers;       /* extra HTTP headers "Name: value" */
+    char *raw_key;         /* api_key and headers as the file has them ("$KEY"), */
+    strlist raw_headers;   /* saved instead of their values */
+    json_object *loaded;   /* as it was read or last saved: a save writes only the differences */
     char *api_key_env;   /* the variable the key came from (saved instead of the key) */
     int origin;          /* EO_*: the file it came from */
     int removed;         /* deleted in the settings (the slot stays: agents point here) */
@@ -65,6 +68,8 @@ typedef struct {
     int timeout_s;   /* per call, 0 = none */
     int origin;      /* EO_*: the file it came from */
     int removed;     /* deleted in the settings (the slot stays: mcp.c points here) */
+    json_object *loaded; /* see endpoint_t; with its name then */
+    char *loaded_name;
 } mcp_conf_t;
 /* Strings of an MCP server are kept as written ($VAR and ${VAR} are
  * expanded by mcp.c when it connects), so that saving keeps them. */
@@ -80,6 +85,8 @@ typedef struct {
     int disabled;    /* with no file types: only switches off the built-in server of that name */
     int origin;      /* EO_*: the file it came from */
     int removed;     /* deleted in the settings (the slot stays) */
+    json_object *loaded;
+    char *loaded_name;
 } lsp_conf_t;
 #define LSP_MAX 64       /* LSP server slots: allocated once, so pointers stay valid */
 
@@ -190,6 +197,9 @@ endpoint_t *conf_endpoint_new(void);
  * EO_NEW, removed until the caller clears it); NULL when the name is taken
  * or all LSP_MAX slots are used */
 lsp_conf_t *conf_lsp_new(const char *name);
+/* the environment variables that hold keys of the configured servers
+ * (appended to out): not for the models' commands */
+void conf_secret_vars(strlist *out);
 void conf_endpoint_remove(endpoint_t *e);
 int conf_save_team(char **where, char **err);
 /* the settings pane changed a general key (as in the file: "max_steps",

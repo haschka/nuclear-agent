@@ -51,7 +51,7 @@ struct na_mount_attr {
     unsigned long long attr_set, attr_clr, propagation, userns_fd;
 };
 
-enum { OP_DIR, OP_SYMLINK, OP_BIND_RO, OP_BIND_RW, OP_TMPFS, OP_HIDE, OP_DEVPTS };
+enum { OP_DIR, OP_SYMLINK, OP_BIND_RO, OP_BIND_RW, OP_TMPFS, OP_TMPFS_ALL, OP_HIDE, OP_DEV, OP_DEVPTS };
 
 typedef struct {
     int kind;
@@ -154,6 +154,45 @@ static int by_length(const void *a, const void *b)
     return la < lb ? -1 : la > lb;
 }
 
+/* a /dev of its own: the harmless devices and the GPUs, not the user's
+ * keyboards, sound, cameras, disks and shared memory */
+static void add_dev(sandbox_t *sb)
+{
+    op_add(sb, OP_DIR, NULL, "/new/dev");
+    op_add(sb, OP_TMPFS, NULL, "/new/dev");
+    static const char *const nodes[] = {"null", "zero", "full", "random", "urandom", "tty", "kvm", "kfd", NULL};
+    for (int i = 0; nodes[i]; i++) {
+        char *src = xasprintf("/old/dev/%s", nodes[i]), *dst = xasprintf("/new/dev/%s", nodes[i]);
+        if (access(src + 4, F_OK) == 0) op_add(sb, OP_DEV, src, dst);
+        free(src);
+        free(dst);
+    }
+    DIR *d = opendir("/dev");
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        if (strncmp(e->d_name, "nvidia", 6) && strcmp(e->d_name, "dri")) continue;
+        char *p = path_join("/dev", e->d_name);
+        if (dir_exists(p)) {
+            add_dir(sb, p, 1);
+        } else {
+            char *src = xasprintf("/old%s", p), *dst = xasprintf("/new%s", p);
+            op_add(sb, OP_DEV, src, dst);
+            free(src);
+            free(dst);
+        }
+        free(p);
+    }
+    if (d) closedir(d);
+    op_add(sb, OP_SYMLINK, "/proc/self/fd", "/new/dev/fd");
+    op_add(sb, OP_SYMLINK, "/proc/self/fd/0", "/new/dev/stdin");
+    op_add(sb, OP_SYMLINK, "/proc/self/fd/1", "/new/dev/stdout");
+    op_add(sb, OP_SYMLINK, "/proc/self/fd/2", "/new/dev/stderr");
+    op_add(sb, OP_SYMLINK, "pts/ptmx", "/new/dev/ptmx");
+    op_add(sb, OP_DIR, NULL, "/new/dev/pts");
+    op_add(sb, OP_DIR, NULL, "/new/dev/shm");
+    op_add(sb, OP_TMPFS_ALL, NULL, "/new/dev/shm");
+}
+
 sandbox_t *sandbox_new(const strlist *rw, const strlist *ro)
 {
     for (size_t i = 0; rw && i < rw->n; i++)
@@ -177,12 +216,15 @@ sandbox_t *sandbox_new(const strlist *rw, const strlist *ro)
                 add_dir(sb, p, 0);
                 /* the users' runtime directories hold their agent sockets */
                 if (!strcmp(sys_ro[i], "run") && dir_exists("/run/user")) op_add(sb, OP_TMPFS, NULL, "/new/run/user");
+                /* home directories and disks that live below them */
+                if (!strcmp(sys_ro[i], "run") && dir_exists("/run/media")) op_add(sb, OP_TMPFS, NULL, "/new/run/media");
+                if (!strcmp(sys_ro[i], "var") && dir_exists("/var/home")) op_add(sb, OP_TMPFS, NULL, "/new/var/home");
             }
             free(dst);
         }
         free(p);
     }
-    add_dir(sb, "/dev", 1);
+    add_dev(sb);
     add_dir(sb, "/proc", 1);
     add_dir(sb, "/tmp", 1);
     /* shorter paths first: a directory inside another is mounted on top */
@@ -305,19 +347,23 @@ int sandbox_enter(const void *arg)
         case OP_TMPFS:
             if (mount("tmpfs", o->dst, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") < 0) return errno;
             break;
+        case OP_TMPFS_ALL: /* writable by every program, like /tmp */
+            if (mount("tmpfs", o->dst, "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777") < 0) return errno;
+            break;
+        case OP_DEV: {
+            int fd = open(o->dst, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+            if (fd < 0) return errno;
+            close(fd);
+            if (mount(o->src, o->dst, NULL, MS_BIND, NULL) < 0 && errno != ENOENT) return errno;
+            break;
+        }
         case OP_HIDE:
             /* a socket that vanished since the parent looked is fine */
             if (mount(o->src, o->dst, NULL, MS_BIND, NULL) < 0 && errno != ENOENT) return errno;
             break;
         case OP_DEVPTS:
-            /* a fresh instance; where the kernel refuses, the user's stay
-             * reachable only as files (TIOCSTI needs the controlling tty,
-             * and commands run without one) */
-            if (mount("devpts", o->dst, "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") == 0) {
-                char ptmx[64];
-                snprintf(ptmx, sizeof(ptmx), "%s/ptmx", o->dst);
-                mount(ptmx, "/new/dev/ptmx", NULL, MS_BIND, NULL);
-            }
+            /* a fresh instance; where the kernel refuses there are none */
+            mount("devpts", o->dst, "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620");
             break;
         default:
             /* a directory that vanished since the parent looked: skipped */

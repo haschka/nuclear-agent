@@ -1,5 +1,15 @@
 *.o
 /nuclear-agent
+/nmd
+/tests/unit
+/tests/*.log
+/tests/*.trs
+/test-suite.log
+/na-modes-*/
+/reader/.deps/
+/reader/.dirstamp
+/tests/.deps/
+/tests/.dirstamp
 /src/.deps/
 /src/.dirstamp
 /Makefile

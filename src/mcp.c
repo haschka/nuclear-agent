@@ -50,6 +50,7 @@ typedef struct mtool {
     struct server *s;
     char *orig;          /* the tool's name on the server */
     char *full;          /* mcp_<server>_<tool> */
+    char *want;          /* the same before a clash with another tool was resolved */
     int readonly;
     struct mtool *next;
 } mtool_t;
@@ -72,7 +73,8 @@ typedef struct server {
     char *session_id;    /* streamable HTTP */
     char *proto;         /* negotiated protocol version */
     char *post_url;      /* legacy SSE */
-    volatile int sse_cancel;
+    struct sse_conn *sse; /* the event stream of this connection, NULL none */
+    int expired;         /* the HTTP session ended (404) */
     char *log_path;
     char *url;           /* cf->url with $VAR expanded, set before each connect;
                             the old one is kept: threads of an earlier
@@ -97,7 +99,7 @@ static int nservers;
 static pending_t *pendings;
 
 static void dispatch(server_t *s, int gen, json_object *msg);
-static int send_msg(server_t *s, json_object *msg, volatile int *cancel, char **err);
+static int send_msg(server_t *s, json_object *msg, int timeout_ms, volatile int *cancel, char **err);
 static void *connect_thread(void *ud);
 
 /* ======================================================================
@@ -231,7 +233,7 @@ static void *async_send_thread(void *ud)
 {
     async_t *a = ud;
     char *err = NULL;
-    send_msg(a->s, a->msg, NULL, &err);
+    send_msg(a->s, a->msg, 30000, NULL, &err);
     if (err) logmsg("mcp %s: reply failed: %s", sname(a->s), err);
     free(err);
     json_object_put(a->msg);
@@ -245,7 +247,7 @@ static void send_async(server_t *s, json_object *msg)
 {
     if (s->transport == TR_STDIO) {
         char *err = NULL;
-        send_msg(s, msg, NULL, &err);
+        send_msg(s, msg, 5000, NULL, &err);
         free(err);
         json_object_put(msg);
         return;
@@ -490,10 +492,24 @@ static int stdio_start(server_t *s, int gen, char **err)
     sl_free(&argv);
     sl_free(&envv);
     free(cwd);
+    fcntl(in[1], F_SETFL, O_NONBLOCK); /* see stdio_write */
     pthread_mutex_lock(&mu);
-    s->pid = pid;
-    s->in_fd = in[1];
+    int current = s->gen == gen && !s->stopping;
+    if (current) {
+        s->pid = pid;
+        s->in_fd = in[1];
+    }
     pthread_mutex_unlock(&mu);
+    if (!current) {
+        /* stopped or restarted meanwhile: nobody else knows this process */
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        close(in[1]);
+        close(out[0]);
+        *err = xstrdup("the server was stopped");
+        return -1;
+    }
     reader_t *r = xmalloc(sizeof(*r));
     r->s = s;
     r->fd = out[0];
@@ -513,26 +529,44 @@ static int stdio_start(server_t *s, int gen, char **err)
     return 0;
 }
 
-static int write_all(int fd, const char *p, size_t n)
+typedef struct {
+    server_t *s;
+    int fd;
+    volatile int *cancel;
+} wstop_t;
+
+static int write_stop(void *ud)
 {
-    while (n) {
-        ssize_t w = write(fd, p, n);
-        if (w < 0 && errno == EINTR) continue;
-        if (w < 0) return -1;
-        p += w;
-        n -= (size_t)w;
-    }
-    return 0;
+    wstop_t *w = ud;
+    if (w->cancel && *w->cancel) return 1;
+    pthread_mutex_lock(&mu);
+    int gone = w->s->in_fd != w->fd; /* transport_close wants it */
+    pthread_mutex_unlock(&mu);
+    return gone;
 }
 
-static int stdio_write(server_t *s, const char *text, char **err)
+static void server_fail(server_t *s, int gen, const char *why);
+
+/* a line for the server. It may not read its input (or wait for us to read
+ * its output): this never waits for ever */
+static int stdio_write(server_t *s, const char *text, int timeout_ms, volatile int *cancel, char **err)
 {
+    char *line = xasprintf("%s\n", text);
     pthread_mutex_lock(&s->wmu);
-    int fd = s->in_fd;
-    int ok = fd >= 0 && write_all(fd, text, strlen(text)) == 0 && write_all(fd, "\n", 1) == 0;
+    pthread_mutex_lock(&mu);
+    int fd = s->in_fd, gen = s->gen;
+    pthread_mutex_unlock(&mu);
+    size_t done = 0;
+    wstop_t w = {s, fd, cancel};
+    int ok = fd >= 0 && fd_write_all(fd, line, strlen(line), timeout_ms > 0 ? timeout_ms : 30000, write_stop, &w, &done) == 0;
     int e = errno;
     pthread_mutex_unlock(&s->wmu);
-    if (!ok) *err = xasprintf("cannot write to the server: %s", fd < 0 ? "not running" : strerror(e));
+    free(line);
+    if (!ok) {
+        *err = xasprintf("cannot write to the server: %s", fd < 0 ? "not running" : e == ETIMEDOUT ? "it does not read its input" : strerror(e));
+        /* half a message: the next one would be read as its rest */
+        if (fd >= 0 && done) server_fail(s, gen, "a message could not be sent completely");
+    }
     return ok ? 0 : -1;
 }
 
@@ -612,7 +646,7 @@ static int post_chunk(void *ud, const char *d, size_t n)
     return 0;
 }
 
-static int http_post(server_t *s, json_object *msg, volatile int *cancel, char **err)
+static int http_post(server_t *s, json_object *msg, int timeout_ms, volatile int *cancel, char **err)
 {
     const char *url;
     pthread_mutex_lock(&mu);
@@ -635,7 +669,7 @@ static int http_post(server_t *s, json_object *msg, volatile int *cancel, char *
     post_ctx p = {.s = s, .gen = gen, .r = &r, .want_id = is_request ? json_object_get_int64(idj) : -1};
     sb_init(&p.body);
     int idle = s->cf->timeout_s > 0 ? s->cf->timeout_s : 0;
-    int rc = http_stream("POST", url, hv, text, strlen(text), 30, idle, cancel, post_chunk, &p, &r);
+    int rc = http_stream_for("POST", url, hv, text, strlen(text), 30, idle, timeout_ms, cancel, post_chunk, &p, &r);
     if (p.sse) {
         sse_finish(&p.sp);
         sse_free(&p.sp);
@@ -646,6 +680,15 @@ static int http_post(server_t *s, json_object *msg, volatile int *cancel, char *
         ret = -1;
     } else if (r.status == 404 && s->transport == TR_HTTP && s->session_id) {
         *err = xstrdup("the server ended the session (HTTP 404)");
+        pthread_mutex_lock(&mu);
+        s->expired = 1;
+        pthread_mutex_unlock(&mu);
+        ret = -1;
+    } else if (r.moved) {
+        *err = xasprintf("the server redirects to another one (%s): put that URL into the configuration", r.moved);
+        ret = -1;
+    } else if (r.err && is_request && !want_done(&p)) {
+        *err = xstrdup(r.err); /* broke off, or too late */
         ret = -1;
     } else if (r.status < 200 || r.status >= 300) {
         char *body = u8_sanitize(r.body ? r.body : "", NA_MIN(r.len, (size_t)300));
@@ -684,9 +727,10 @@ static int http_post(server_t *s, json_object *msg, volatile int *cancel, char *
 }
 
 /* legacy SSE: the GET stream */
-typedef struct {
+typedef struct sse_conn {
     server_t *s;
     int gen;
+    volatile int cancel; /* of this connection: a restart makes a new one */
 } sse_reader_t;
 
 static void sse_event(void *ud, const char *event, const char *data, const char *id)
@@ -712,9 +756,19 @@ static void sse_event(void *ud, const char *event, const char *data, const char 
             size_t dn = ls ? (size_t)(ls - base) + 1 : n;
             url = xasprintf("%.*s%s", (int)dn, base, data);
         }
+        if (!url_same_server(base, url)) {
+            /* the configured headers (keys) go there */
+            logmsg("mcp %s: refused to post to another server: %s", sname(s), url);
+            free(url);
+            return;
+        }
         pthread_mutex_lock(&mu);
-        free(s->post_url);
-        s->post_url = url;
+        if (s->gen == r->gen) {
+            free(s->post_url);
+            s->post_url = url;
+        } else {
+            free(url); /* an old connection */
+        }
         pthread_cond_broadcast(&cv);
         pthread_mutex_unlock(&mu);
         return;
@@ -744,7 +798,7 @@ static void *sse_reader(void *ud)
     sse_parser p;
     sse_init(&p, sse_event, r);
     http_resp res;
-    int rc = http_stream("GET", s->url, hv, NULL, 0, 30, 0, &s->sse_cancel, sse_chunk, &p, &res);
+    int rc = http_stream("GET", s->url, hv, NULL, 0, 30, 0, &r->cancel, sse_chunk, &p, &res);
     sse_finish(&p);
     sse_free(&p);
     char *why;
@@ -754,6 +808,9 @@ static void *sse_reader(void *ud)
     http_resp_free(&res);
     sl_free(&hl);
     free(hv);
+    pthread_mutex_lock(&mu);
+    if (s->sse == r) s->sse = NULL;
+    pthread_mutex_unlock(&mu);
     server_fail(s, r->gen, why);
     free(why);
     free(r);
@@ -765,11 +822,17 @@ static int sse_start(server_t *s, int gen, char **err)
     pthread_mutex_lock(&mu);
     free(s->post_url);
     s->post_url = NULL;
-    s->sse_cancel = 0;
-    pthread_mutex_unlock(&mu);
-    sse_reader_t *r = xmalloc(sizeof(*r));
+    sse_reader_t *r = xcalloc(1, sizeof(*r));
     r->s = s;
     r->gen = gen;
+    int current = s->gen == gen && !s->stopping;
+    if (current) s->sse = r;
+    pthread_mutex_unlock(&mu);
+    if (!current) {
+        free(r);
+        *err = xstrdup("the server was stopped");
+        return -1;
+    }
     pthread_t th;
     pthread_attr_t at;
     pthread_attr_init(&at);
@@ -777,6 +840,9 @@ static int sse_start(server_t *s, int gen, char **err)
     int ok = pthread_create(&th, &at, sse_reader, r) == 0;
     pthread_attr_destroy(&at);
     if (!ok) {
+        pthread_mutex_lock(&mu);
+        if (s->sse == r) s->sse = NULL;
+        pthread_mutex_unlock(&mu);
         free(r);
         *err = xstrdup("cannot start the event stream thread");
         return -1;
@@ -788,11 +854,11 @@ static int sse_start(server_t *s, int gen, char **err)
     pthread_mutex_lock(&mu);
     while (!s->post_url && s->gen == gen && s->state != MCP_FAILED)
         if (pthread_cond_timedwait(&cv, &mu, &dl) == ETIMEDOUT) break;
-    int have = s->post_url != NULL;
+    int have = s->post_url != NULL && s->gen == gen;
+    if (!have && s->sse == r) r->cancel = 1;
     pthread_mutex_unlock(&mu);
     if (!have) {
-        *err = xstrdup("the event stream sent no endpoint");
-        s->sse_cancel = 1;
+        *err = xstrdup("the event stream sent no endpoint on this server");
         return -1;
     }
     return 0;
@@ -802,10 +868,10 @@ static int sse_start(server_t *s, int gen, char **err)
  * JSON-RPC
  * ====================================================================== */
 
-static int send_msg(server_t *s, json_object *msg, volatile int *cancel, char **err)
+static int send_msg(server_t *s, json_object *msg, int timeout_ms, volatile int *cancel, char **err)
 {
-    if (s->transport == TR_STDIO) return stdio_write(s, jtext(msg), err);
-    return http_post(s, msg, cancel, err);
+    if (s->transport == TR_STDIO) return stdio_write(s, jtext(msg), timeout_ms, cancel, err);
+    return http_post(s, msg, timeout_ms, cancel, err);
 }
 
 static void notify(server_t *s, const char *method, json_object *params)
@@ -815,10 +881,23 @@ static void notify(server_t *s, const char *method, json_object *params)
     json_object_object_add(m, "method", json_object_new_string(method));
     if (params) json_object_object_add(m, "params", params);
     char *err = NULL;
-    send_msg(s, m, NULL, &err);
+    send_msg(s, m, 10000, NULL, &err);
     if (err) logmsg("mcp %s: %s: %s", sname(s), method, err);
     free(err);
     json_object_put(m);
+}
+
+/* tell the server that nobody waits for request id any more; without
+ * waiting for it */
+static void notify_cancelled(server_t *s, long long id, const char *reason)
+{
+    json_object *m = json_object_new_object(), *p = json_object_new_object();
+    json_object_object_add(m, "jsonrpc", json_object_new_string("2.0"));
+    json_object_object_add(m, "method", json_object_new_string("notifications/cancelled"));
+    json_object_object_add(p, "requestId", json_object_new_int64(id));
+    json_object_object_add(p, "reason", json_object_new_string(reason));
+    json_object_object_add(m, "params", p);
+    send_async(s, m);
 }
 
 /* a request; the "result" (a new reference) or NULL with *err set.
@@ -837,22 +916,28 @@ static json_object *rpc(server_t *s, const char *method, json_object *params, in
     json_object_object_add(m, "method", json_object_new_string(method));
     if (params) json_object_object_add(m, "params", params);
     char *serr = NULL;
-    int rc = send_msg(s, m, cancel, &serr);
+    long long start = now_ms();
+    int rc = send_msg(s, m, timeout_ms, cancel, &serr);
     json_object_put(m);
     if (rc < 0) {
         pthread_mutex_lock(&mu);
         pending_remove(p);
         pthread_mutex_unlock(&mu);
+        int late = timeout_ms > 0 && now_ms() - start >= timeout_ms;
+        if (s->transport != TR_STDIO && ((cancel && *cancel) || late) && strcmp(method, "initialize"))
+            notify_cancelled(s, id, late ? "timed out" : "cancelled by the user");
         if (cancel && *cancel) {
             free(serr);
             *err = xstrdup("cancelled");
+        } else if (late) {
+            free(serr);
+            *err = xasprintf("no answer within %d s", timeout_ms / 1000);
         } else {
             *err = serr;
         }
         return NULL;
     }
 
-    long long start = now_ms();
     int cancelled = 0, timed_out = 0;
     pthread_mutex_lock(&mu);
     while (!p->done) {
@@ -886,12 +971,7 @@ static json_object *rpc(server_t *s, const char *method, json_object *params, in
 
     if (!done) {
         if (cancelled || timed_out) {
-            json_object *cp = json_object_new_object();
-            json_object_object_add(cp, "requestId", json_object_new_int64(id));
-            json_object_object_add(cp, "reason",
-                                   json_object_new_string(cancelled ? "cancelled by the user"
-                                                                    : "timed out"));
-            notify(s, "notifications/cancelled", cp);
+            notify_cancelled(s, id, cancelled ? "cancelled by the user" : "timed out");
             *err = cancelled ? xstrdup("cancelled")
                              : xasprintf("no answer within %d s", timeout_ms / 1000);
         } else {
@@ -924,12 +1004,24 @@ static json_object *rpc(server_t *s, const char *method, json_object *params, in
  * tools
  * ====================================================================== */
 
+static unsigned name_hash(const char *s)
+{
+    unsigned h = 2166136261u;
+    for (; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
+    return (h ^ h >> 16) & 0xffff;
+}
+
 static char *tool_full_name(const char *server, const char *tool)
 {
     char *raw = xasprintf("mcp_%s_%s", server, tool);
     for (char *p = raw; *p; p++)
         if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-') *p = '_';
-    if (strlen(raw) > 64) raw[64] = 0;
+    if (strlen(raw) > 64) {
+        /* cut, with a hash of the whole name: two long names may start alike */
+        char h[8];
+        snprintf(h, sizeof(h), "_%04x", name_hash(tool));
+        strcpy(raw + 59, h);
+    }
     return raw;
 }
 
@@ -974,6 +1066,34 @@ static void add_image(toolctx_t *c, json_object *item, strbuf *out)
     else sb_printf(out, "[image %s attached]\n", im->mime);
 }
 
+/* connect_thread's first exchange */
+static int handshake(server_t *s, char **err);
+
+/* a new HTTP session after the server ended the one named old; 0 ok */
+static int session_renew(server_t *s, const char *old, char **err)
+{
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    int r = 0;
+    pthread_mutex_lock(&one);
+    pthread_mutex_lock(&mu);
+    /* another call may have renewed it already */
+    int need = s->expired && (!s->session_id || !old || !strcmp(s->session_id, old));
+    if (need) {
+        free(s->session_id);
+        s->session_id = NULL;
+        free(s->proto);
+        s->proto = NULL;
+        s->expired = 0;
+    }
+    pthread_mutex_unlock(&mu);
+    if (need) {
+        logmsg("mcp %s: the session ended; starting a new one", sname(s));
+        r = handshake(s, err);
+    }
+    pthread_mutex_unlock(&one);
+    return r;
+}
+
 static int mcp_run(toolctx_t *c, json_object *args, tool_t *t)
 {
     mtool_t *mt = t->ud;
@@ -996,8 +1116,19 @@ static int mcp_run(toolctx_t *c, json_object *args, tool_t *t)
     json_object_object_add(params, "name", json_object_new_string(mt->orig));
     json_object_object_add(params, "arguments", args ? json_object_get(args) : json_object_new_object());
     char *err = NULL;
-    json_object *res = rpc(s, "tools/call", params, s->cf->timeout_s > 0 ? s->cf->timeout_s * 1000 : 0,
-                           c->cancel, &err);
+    int tmo = s->cf->timeout_s > 0 ? s->cf->timeout_s * 1000 : 0;
+    pthread_mutex_lock(&mu);
+    char *sid = s->session_id ? xstrdup(s->session_id) : NULL;
+    pthread_mutex_unlock(&mu);
+    json_object *res = rpc(s, "tools/call", json_object_get(params), tmo, c->cancel, &err);
+    if (!res && s->expired && !(c->cancel && *c->cancel)) {
+        /* refused before it ran: safe to send again */
+        free(err);
+        err = NULL;
+        if (session_renew(s, sid, &err) == 0) res = rpc(s, "tools/call", json_object_get(params), tmo, c->cancel, &err);
+    }
+    free(sid);
+    json_object_put(params);
     if (!res) {
         tool_err(c, "%s", err ? err : "failed");
         free(err);
@@ -1059,12 +1190,32 @@ static int mcp_run(toolctx_t *c, json_object *args, tool_t *t)
 
 static mtool_t *mtool_get(server_t *s, const char *orig)
 {
-    for (mtool_t *m = s->tools; m; m = m->next)
-        if (!strcmp(m->orig, orig)) return m;
-    mtool_t *m = xcalloc(1, sizeof(*m));
+    mtool_t *m;
+    char *full = tool_full_name(sname(s), orig);
+    for (m = s->tools; m; m = m->next)
+        if (!strcmp(m->orig, orig)) break;
+    if (m && !strcmp(m->want, full)) {
+        free(full);
+        return m;
+    }
+    /* "a.b" and "a_b" would get the same name */
+    char *name = xstrdup(full);
+    for (mtool_t *o = s->tools; o; o = o->next)
+        if (o != m && !strcmp(o->full, name)) {
+            free(name);
+            name = xasprintf("%.59s_%04x", full, name_hash(orig));
+            break;
+        }
+    if (m) { /* the server was renamed (the old names may still be read: kept) */
+        m->want = full;
+        m->full = name;
+        return m;
+    }
+    m = xcalloc(1, sizeof(*m));
     m->s = s;
     m->orig = xstrdup(orig);
-    m->full = tool_full_name(sname(s), orig);
+    m->want = full;
+    m->full = name;
     pthread_mutex_lock(&mu);
     m->next = s->tools;
     s->tools = m;
@@ -1151,8 +1302,9 @@ static void transport_close(server_t *s)
     s->in_fd = -1;
     char *sid = s->transport == TR_HTTP ? s->session_id : NULL;
     if (sid) s->session_id = NULL;
-    s->sse_cancel = 1;
+    if (s->sse) s->sse->cancel = 1;
     pthread_mutex_unlock(&mu);
+    /* a writer that waits for the server sees in_fd change and lets go */
     if (fd >= 0) {
         pthread_mutex_lock(&s->wmu);
         close(fd);
@@ -1229,6 +1381,33 @@ static int is_current(server_t *s, int gen)
     return c;
 }
 
+static int handshake(server_t *s, char **err)
+{
+    json_object *params = json_object_new_object();
+    json_object_object_add(params, "protocolVersion", json_object_new_string(PROTO_VERSION));
+    json_object *caps = json_object_new_object();
+    json_object *roots = json_object_new_object();
+    json_object_object_add(roots, "listChanged", json_object_new_boolean(0));
+    json_object_object_add(caps, "roots", roots);
+    json_object_object_add(params, "capabilities", caps);
+    json_object *ci = json_object_new_object();
+    json_object_object_add(ci, "name", json_object_new_string("nuclear-agent"));
+    json_object_object_add(ci, "version", json_object_new_string(NA_VERSION));
+    json_object_object_add(params, "clientInfo", ci);
+    json_object *res = rpc(s, "initialize", params, INIT_TIMEOUT_MS, NULL, err);
+    if (!res) return -1;
+    const char *pv = jstr(res, "protocolVersion");
+    pthread_mutex_lock(&mu);
+    s->proto = xstrdup(pv ? pv : PROTO_VERSION);
+    pthread_mutex_unlock(&mu);
+    json_object *si = jget(res, "serverInfo");
+    logmsg("mcp %s: connected to %s %s (protocol %s)", sname(s), jstr(si, "name") ? jstr(si, "name") : "?",
+           jstr(si, "version") ? jstr(si, "version") : "", s->proto);
+    json_object_put(res);
+    notify(s, "notifications/initialized", NULL);
+    return 0;
+}
+
 static void *connect_thread(void *ud)
 {
     start_t *st = ud;
@@ -1243,29 +1422,7 @@ static void *connect_thread(void *ud)
     else if (s->transport == TR_SSE) rc = sse_start(s, gen, &err);
     if (rc < 0) goto fail;
 
-    json_object *params = json_object_new_object();
-    json_object_object_add(params, "protocolVersion", json_object_new_string(PROTO_VERSION));
-    json_object *caps = json_object_new_object();
-    json_object *roots = json_object_new_object();
-    json_object_object_add(roots, "listChanged", json_object_new_boolean(0));
-    json_object_object_add(caps, "roots", roots);
-    json_object_object_add(params, "capabilities", caps);
-    json_object *ci = json_object_new_object();
-    json_object_object_add(ci, "name", json_object_new_string("nuclear-agent"));
-    json_object_object_add(ci, "version", json_object_new_string(NA_VERSION));
-    json_object_object_add(params, "clientInfo", ci);
-    json_object *res = rpc(s, "initialize", params, INIT_TIMEOUT_MS, NULL, &err);
-    if (!res) goto fail;
-    const char *pv = jstr(res, "protocolVersion");
-    pthread_mutex_lock(&mu);
-    s->proto = xstrdup(pv ? pv : PROTO_VERSION);
-    pthread_mutex_unlock(&mu);
-    json_object *si = jget(res, "serverInfo");
-    logmsg("mcp %s: connected to %s %s (protocol %s)", sname(s), jstr(si, "name") ? jstr(si, "name") : "?",
-           jstr(si, "version") ? jstr(si, "version") : "", s->proto);
-    json_object_put(res);
-    notify(s, "notifications/initialized", NULL);
-
+    if (handshake(s, &err) < 0) goto fail;
     int n = list_tools(s, &err);
     if (n < 0) goto fail;
     if (is_current(s, gen) && s->state == MCP_CONNECTING) set_status(s, MCP_READY, NULL, n);
@@ -1308,6 +1465,7 @@ static void start_server(server_t *s)
     s->proto = NULL;
     free(s->session_id);
     s->session_id = NULL;
+    s->expired = 0;
     pthread_mutex_unlock(&mu);
     set_status(s, MCP_CONNECTING, NULL, 0);
     pthread_t th;
@@ -1438,7 +1596,10 @@ const char *mcp_error(int i) { return i >= 0 && i < nservers ? servers[i].error 
 
 int mcp_all_settled(void)
 {
+    int r = 1;
+    app_lock();
     for (int i = 0; i < nservers; i++)
-        if (servers[i].state == MCP_CONNECTING) return 0;
-    return 1;
+        if (servers[i].state == MCP_CONNECTING) r = 0;
+    app_unlock();
+    return r;
 }

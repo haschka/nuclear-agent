@@ -357,7 +357,9 @@ default up to two per endpoint, at most 8), each in a private copy, as a
 manager loop of up to \fBteam.rounds\fR rounds (default 6): round 1 solves
 the task; while the test fails, a fresh read-only manager reads the notes,
 the diff and the test output and names one next task, which a fresh worker
-does, rewriting \fInotes.md\fR. A failing test overrides a manager's DONE;
+does, rewriting \fInotes.md\fR. A manager can report that \fIcheck.sh\fR
+contradicts the task; a separate agent reviews that (at most twice) and
+corrects it if so. A failing test overrides a manager's DONE;
 a repeated task ends the candidate; cut-off work is summarized into the
 notes. The first candidate that passes wins and stops everything else; a
 lane whose candidate ended starts another (\fBteam.candidates\fR in all,

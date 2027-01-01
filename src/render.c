@@ -299,8 +299,20 @@ static char *clean_text(const char *s, size_t n, int tabw)
             p++;
         } else {
             size_t l = ch_len(p, e);
-            sb_addn(&b, p, l);
-            col += ch_width(p, l);
+            const unsigned char *u = (const unsigned char *)p;
+            if (l == 2 && u[0] == 0xc2 && u[1] < 0xa0) {
+                /* C1: control characters for a terminal */
+            } else if (l == 3 && u[0] == 0xe2 &&
+                       ((u[1] == 0x80 && u[2] >= 0xaa && u[2] <= 0xae) || (u[1] == 0x81 && u[2] >= 0xa6 && u[2] <= 0xa9))) {
+                /* these reorder the text around them: what is shown would not be what is there */
+                char t[16];
+                int k = snprintf(t, sizeof(t), "<U+%04X>", 0x2000 | (u[1] & 0x3f) << 6 | (u[2] & 0x3f));
+                sb_add(&b, t);
+                col += k;
+            } else {
+                sb_addn(&b, p, l);
+                col += ch_width(p, l);
+            }
             p += l;
         }
     }
@@ -947,6 +959,8 @@ void text_render(const char *text, int width, int slot, int fx, rlines_t *out)
  * diffs
  * ====================================================================== */
 
+static int line_no(int n) { return n < 0 ? 0 : n > 99999999 ? 99999999 : n; }
+
 void diff_render(const char *diff, int width, rlines_t *out)
 {
     if (width < 1) width = 1;
@@ -961,6 +975,7 @@ void diff_render(const char *diff, int width, rlines_t *out)
         int a, b, cc = 0, d = 0;
         if (sscanf(l.v[i], "@@ -%d,%d +%d,%d", &a, &cc, &b, &d) >= 3 ||
             sscanf(l.v[i], "@@ -%d +%d", &a, &b) == 2) {
+            a = line_no(a), b = line_no(b), cc = line_no(cc), d = line_no(d);
             if (a + cc > maxno) maxno = a + cc;
             if (b + d > maxno) maxno = b + d;
         }
@@ -984,10 +999,10 @@ void diff_render(const char *diff, int width, rlines_t *out)
                 else if (sscanf(s, "@@ -%d +%d,%d", &a, &b, &d) == 3) cc = 1;
                 else sscanf(s, "@@ -%d +%d", &a, &b);
             }
-            old_no = a;
-            new_no = b;
-            old_left = cc;
-            new_left = d;
+            old_no = line_no(a);
+            new_no = line_no(b);
+            old_left = line_no(cc);
+            new_left = line_no(d);
             flat_t f;
             fl_init(&f);
             fl_add(&f, s, strlen(s), C_DIFF_HUNK, 0);
@@ -1291,8 +1306,78 @@ static void process_emphasis(ilist_t *l, int base, ilist_t *out)
     }
 }
 
+/* match_bracket for every [ of a paragraph in one pass (one search for
+ * each of them would be quadratic): the index of its ], or n */
+static size_t *bracket_map(const char *s, size_t n)
+{
+    size_t *m = xmalloc((n + 1) * sizeof(*m)), *st = xmalloc((n + 1) * sizeof(*st)), sp = 0;
+    for (size_t k = 0; k < n; k++) {
+        m[k] = n;
+        if (s[k] == '\\') {
+            if (++k < n) m[k] = n;
+        } else if (s[k] == '`') {
+            size_t r = k;
+            while (r < n && s[r] == '`') r++;
+            size_t run = r - k, t = r, end = r;
+            while (t < n) {
+                while (t < n && s[t] != '`') t++;
+                size_t c = t;
+                while (t < n && s[t] == '`') t++;
+                if (c < n && t - c == run) {
+                    end = t;
+                    break;
+                }
+            }
+            for (size_t j = k; j < end; j++) m[j] = n;
+            k = end - 1;
+        } else if (s[k] == '[') {
+            st[sp++] = k;
+        } else if (s[k] == ']') {
+            if (sp) m[st[--sp]] = k;
+        } else if (s[k] == '\n' && k + 1 < n && s[k + 1] == '\n') {
+            sp = 0;
+        }
+    }
+    free(st);
+    return m;
+}
+
+/* a tag from s[i] == '<' as HTML writes it; 0 for "a<b && c>d",
+ * "vector<int>" is for the caller to sort out by name */
+static int tag_shape(const char *s, size_t i, size_t k)
+{
+    size_t p = i + 1;
+    int close = s[p] == '/';
+    p += (size_t)close;
+    if (p >= k || !isalpha((unsigned char)s[p])) return 0;
+    while (p < k && (isalnum((unsigned char)s[p]) || s[p] == '-')) p++;
+    if (p == k) return 1;
+    if (s[p] == '/') return !close && p + 1 == k;
+    if (!isspace((unsigned char)s[p])) return 0;
+    while (p < k && isspace((unsigned char)s[p])) p++;
+    if (p == k) return 1;
+    return !close && (isalpha((unsigned char)s[p]) || s[p] == '/' || s[p] == '_' || s[p] == ':');
+}
+
+static int known_tag(const char *name)
+{
+    static const char *const t[] = {
+        "a",    "abbr",  "address", "article", "aside",   "b",       "bdo",    "big",    "blockquote", "br",
+        "center", "cite", "code",   "col",     "colgroup", "dd",     "del",    "details", "dfn",   "div",
+        "dl",   "dt",    "em",      "figcaption", "figure", "font",  "footer", "h1",     "h2",     "h3",
+        "h4",   "h5",    "h6",      "header",  "hr",      "i",       "img",    "ins",    "kbd",    "li",
+        "main", "mark",  "nav",     "ol",      "p",       "picture", "pre",    "q",      "s",      "samp",
+        "section", "small", "source", "span",  "strike",  "strong",  "sub",    "summary", "sup",   "table",
+        "tbody", "td",   "tfoot",   "th",      "thead",   "tr",      "tt",     "u",      "ul",     "var",
+        "video", "wbr",  NULL};
+    for (int i = 0; t[i]; i++)
+        if (!strcmp(name, t[i])) return 1;
+    return 0;
+}
+
 static void inline_parse(const char *s, size_t n, int base, int bfx, ilist_t *out, int depth)
 {
+    size_t *brackets = NULL;
     ilist_t l;
     il_init(&l);
     int hfx = 0;       /* <b> <i> from inline HTML */
@@ -1415,7 +1500,8 @@ static void inline_parse(const char *s, size_t n, int base, int bfx, ilist_t *ou
         if ((c == '[' || (c == '!' && i + 1 < n && s[i + 1] == '[')) && depth < 4) {
             int img = c == '!';
             size_t ob = img ? i + 1 : i;
-            size_t cb = match_bracket(s, n, ob, '[', ']');
+            if (!brackets) brackets = bracket_map(s, n);
+            size_t cb = brackets[ob];
             if (cb < n && cb + 1 < n && s[cb + 1] == '(') {
                 size_t cp = match_bracket(s, n, cb + 1, '(', ')');
                 if (cp < n) {
@@ -1493,7 +1579,7 @@ static void inline_parse(const char *s, size_t n, int base, int bfx, ilist_t *ou
                         for (size_t q = 0; q < nn; q++) name[q] = (char)tolower((unsigned char)nm[q]);
                         name[nn] = 0;
                     }
-                    if (nn && nn < sizeof(name)) {
+                    if (nn && nn < sizeof(name) && known_tag(name) && tag_shape(s, i, k)) {
                         if (!strcmp(name, "br")) il_txt(&l, "\n", 1, slot, fx);
                         else if (!strcmp(name, "b") || !strcmp(name, "strong"))
                             hfx = close ? hfx & ~FX_BOLD : hfx | FX_BOLD;
@@ -1544,6 +1630,7 @@ static void inline_parse(const char *s, size_t n, int base, int bfx, ilist_t *ou
     }
     process_emphasis(&l, base, out);
     il_free(&l);
+    free(brackets);
 }
 
 /* items to flat text */
@@ -1811,6 +1898,7 @@ static int starts_block(char **ln, int i, int n)
     return 0;
 }
 
+#define MAX_NEST 32
 static void md_blocks(char **ln, int n, int width, int base, rlines_t *out, int depth);
 
 /* each line of src into out with a prefix in front (first line pfx1, the
@@ -1828,9 +1916,9 @@ static void prefix_lines(rlines_t *src, const rline_t *pfx1, const rline_t *pfx2
 static void render_table(char **ln, int start, int end, int width, int base, rlines_t *out)
 {
     int nc = 0;
-    char align[64];
-    table_sep(ln[start + 1], &nc, align, 64);
-    if (nc > 64) nc = 64;
+    int maxc = (int)strlen(ln[start + 1]) + 1;
+    char *align = xcalloc((size_t)maxc, 1);
+    table_sep(ln[start + 1], &nc, align, maxc);
     /* rows of cells: header, then the body */
     int nrows = end - start - 1;
     strlist *rows = xcalloc((size_t)nrows, sizeof(strlist));
@@ -1872,16 +1960,16 @@ static void render_table(char **ln, int start, int end, int width, int base, rli
     int avail = width - frame;
     if (avail < 6 * nc) {
         /* too narrow for a grid: "header: value" lines per row */
-        for (int y = 1; y < nrows; y++) {
+        for (int y = nrows > 1 ? 1 : 0; y < nrows; y++) {
             if (y > 1) rl_add(out, 0);
             for (int x = 0; x < nc; x++) {
                 flat_t f;
                 fl_init(&f);
                 const flat_t *h = &cell[x];
                 for (size_t k = 0; k < h->n; k++) fl_add(&f, h->s + k, 1, h->slot[k], h->fx[k]);
-                fl_add(&f, ": ", 2, base, FX_BOLD);
+                if (y) fl_add(&f, ": ", 2, base, FX_BOLD);
                 const flat_t *v = &cell[y * nc + x];
-                for (size_t k = 0; k < v->n; k++) fl_add(&f, v->s + k, 1, v->slot[k], v->fx[k]);
+                for (size_t k = 0; y && k < v->n; k++) fl_add(&f, v->s + k, 1, v->slot[k], v->fx[k]);
                 if (f.n) fl_wrap(&f, width, 0, 1, out);
                 fl_free(&f);
             }
@@ -1951,6 +2039,7 @@ static void render_table(char **ln, int start, int end, int width, int base, rli
     free(natw);
     for (int y = 0; y < nrows; y++) sl_free(&rows[y]);
     free(rows);
+    free(align);
 }
 
 static void render_heading(const char *t, size_t tn, int level, int width, rlines_t *out)
@@ -1961,6 +2050,19 @@ static void render_heading(const char *t, size_t tn, int level, int width, rline
 
 static void md_blocks(char **ln, int n, int width, int base, rlines_t *out, int depth)
 {
+    if (depth > MAX_NEST) {
+        /* nobody writes this; a model that repeats itself does, and the
+         * recursion would use up the stack */
+        flat_t f;
+        fl_init(&f);
+        for (int k = 0; k < n; k++) {
+            if (k) fl_add(&f, "\n", 1, base, 0);
+            fl_add(&f, ln[k], strlen(ln[k]), base, 0);
+        }
+        if (f.n) fl_wrap(&f, width, 0, 1, out);
+        fl_free(&f);
+        return;
+    }
     if (width < 1) width = 1;
     int start_n = out->n;
     int need_blank = 0;

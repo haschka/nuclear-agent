@@ -13,6 +13,7 @@
 #include "access.h"
 #include "util.h"
 
+#include <limits.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -212,9 +213,9 @@ static int t_view(toolctx_t *c, json_object *args, tool_t *t)
         goto fail;
     }
     size_t len;
-    char *data = file_read(abs, &len);
+    char *data = tool_read(abs, &len);
     if (!data) {
-        tool_err(c, "Cannot read %s: %s", pp, strerror(errno));
+        tool_err(c, "Cannot read %s: %s", pp, tool_read_error(errno));
         goto fail;
     }
     if (image_mime((const unsigned char *)data, len)) {
@@ -251,6 +252,7 @@ static int t_view(toolctx_t *c, json_object *args, tool_t *t)
     long long lim = jint(args, "limit", -1);
     if (lim < 0) lim = jint(args, "lines", VIEW_LIMIT);
     if (lim < 1) lim = VIEW_LIMIT;
+    if (lim > INT_MAX / 2) lim = INT_MAX / 2;
     int total = str_lines(data);
     if (total == 0) {
         tool_out(c, "%s is empty.", pp);
@@ -361,6 +363,25 @@ static int must_have_read(toolctx_t *c, const char *abs, const char *pp)
     return -1;
 }
 
+/* the text of a file to change; files with NUL bytes are refused (string
+ * functions would drop everything after the first one) */
+static char *read_for_change(toolctx_t *c, const char *abs, const char *pp)
+{
+    size_t n = 0;
+    char *t = tool_read(abs, &n);
+    if (!t) {
+        tool_err(c, "Cannot read %s: %s", pp, tool_read_error(errno));
+        return NULL;
+    }
+    if (strlen(t) != n) {
+        tool_err(c, "%s contains NUL bytes (a binary file): the text tools would damage it. Use a program "
+                    "made for its format.", pp);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
 /* confirm, write and record a new content of abs; old may be NULL (new
  * file). Sets the display to the diff. 0 ok. */
 static int commit_change(toolctx_t *c, const char *tool, const char *abs, const char *pp,
@@ -388,6 +409,25 @@ static int commit_change(toolctx_t *c, const char *tool, const char *abs, const 
         free(d);
         return -1;
     }
+    /* the question may have been open for long: the file (or a directory on
+     * its path) may be another one now */
+    char *again = NULL;
+    if (access_check(c->agent, abs, 1, &again) < 0) {
+        tool_err(c, "%s", again);
+        free(again);
+        free(d);
+        return -1;
+    }
+    size_t nl = 0;
+    char *now = old ? tool_read(abs, &nl) : NULL;
+    int moved = old ? !now || nl != strlen(old) || memcmp(now, old, nl) : file_exists(abs);
+    free(now);
+    if (moved) {
+        tool_err(c, "%s changed on disk while this change was waiting; nothing was written. View it and "
+                    "make the change again.", pp);
+        free(d);
+        return -1;
+    }
     if (file_write(abs, new_text, strlen(new_text)) < 0) {
         tool_err(c, "Cannot write %s: %s", pp, strerror(errno));
         free(d);
@@ -402,6 +442,8 @@ static int commit_change(toolctx_t *c, const char *tool, const char *abs, const 
     if (removed) *removed = rem;
     return 0;
 }
+
+static char *lf_to_crlf(const char *s);
 
 static void append_lsp(toolctx_t *c, const char *abs)
 {
@@ -430,7 +472,7 @@ static int t_write(toolctx_t *c, json_object *args, tool_t *t)
     char *abs = tool_path_access(c, p, 1);
     if (!abs) return -1;
     char *pp = pretty(c, abs);
-    char *old = NULL;
+    char *old = NULL, *crlf = NULL;
     int ret = -1;
     if (dir_exists(abs)) {
         tool_err(c, "%s is a directory; give the path of a file inside it.", pp);
@@ -438,11 +480,11 @@ static int t_write(toolctx_t *c, json_object *args, tool_t *t)
     }
     if (file_exists(abs)) {
         if (must_have_read(c, abs, pp) < 0) goto out;
-        old = file_read(abs, NULL);
-        if (!old) {
-            tool_err(c, "Cannot read %s: %s", pp, strerror(errno));
-            goto out;
-        }
+        old = read_for_change(c, abs, pp);
+        if (!old) goto out;
+        /* a file whose lines all end in CRLF stays one */
+        size_t lf = str_count(old, "\n");
+        if (lf && lf == str_count(old, "\r\n") && !strchr(content, '\r')) content = crlf = lf_to_crlf(content);
         if (!strcmp(old, content)) {
             tool_out(c, "No changes: %s already has exactly this content.", pp);
             ret = 0;
@@ -454,11 +496,13 @@ static int t_write(toolctx_t *c, json_object *args, tool_t *t)
     if (old) tool_out(c, "Wrote %s (%d line%s, +%d -%d).", pp, str_lines(content),
                       str_lines(content) == 1 ? "" : "s", add, rem);
     else tool_out(c, "Created %s (%d line%s).", pp, str_lines(content), str_lines(content) == 1 ? "" : "s");
+    if (crlf) sb_add(&c->out, " Its CRLF line endings were kept.");
     append_lsp(c, abs);
     c->summary = xasprintf("%s +%d -%d", pp, add, rem);
     ret = 0;
 out:
     free(old);
+    free(crlf);
     free(pp);
     free(abs);
     return ret;
@@ -569,45 +613,62 @@ static int fuzzy_eq(const char *a, size_t na, const char *b, size_t nb, int inde
     return na == nb && !memcmp(a, b, na);
 }
 
-/* shift the indentation of one line from "from" to "to" */
-static void shift_line(strbuf *b, const char *p, size_t n, const char *from, size_t nfrom,
-                       const char *to, size_t nto)
+/* the indentation of a line of new_string in the file: old_string's lines
+ * and the file's lines they matched give pairs (from, to). An indentation
+ * old_string has is looked up; another one is moved by the same amount as
+ * all pairs, when they agree. 0 when that is not known: guessing would put
+ * the line into another block. */
+typedef struct {
+    const char *from, *to;
+    size_t nf, nt;
+} indent_t;
+
+static int map_indent(strbuf *b, const char *p, size_t w, const indent_t *v, int n)
 {
-    if (lead_ws(p, n) == n) {
-        sb_addn(b, p, n);
-    } else if (nfrom <= n && !memcmp(p, from, nfrom)) {
-        sb_addn(b, to, nto);
-        sb_addn(b, p + nfrom, n - nfrom);
-    } else if (nto > nfrom && !memcmp(to, from, nfrom)) {
-        /* deeper in the file: add the difference */
-        sb_addn(b, to + nfrom, nto - nfrom);
-        sb_addn(b, p, n);
-    } else {
-        sb_addn(b, p, n);
+    for (int i = 0; i < n; i++)
+        if (v[i].nf == w && !memcmp(v[i].from, p, w)) {
+            sb_addn(b, v[i].to, v[i].nt);
+            return 1;
+        }
+    if (!n) return 0;
+    long d = (long)v[0].nt - (long)v[0].nf;
+    char ch = v[0].nf ? v[0].from[0] : v[0].nt ? v[0].to[0] : w ? p[0] : ' ';
+    for (int i = 0; i < n; i++) {
+        if ((long)v[i].nt - (long)v[i].nf != d) return 0;
+        for (size_t k = 0; k < v[i].nf; k++) if (v[i].from[k] != ch) return 0;
+        for (size_t k = 0; k < v[i].nt; k++) if (v[i].to[k] != ch) return 0;
     }
+    for (size_t k = 0; k < w; k++) if (p[k] != ch) return 0;
+    if ((long)w + d < 0) return 0;
+    for (long k = 0; k < (long)w + d; k++) sb_addc(b, ch);
+    return 1;
 }
 
-/* re-indent repl: its first line moves by the first delta, the others by
- * the second (old_string often starts after the indentation of its first
- * line, while the rest is copied with it) */
-static char *reindent(const char *repl, const char *f1, size_t nf1, const char *t1, size_t nt1,
-                      const char *f2, size_t nf2, const char *t2, size_t nt2)
+/* re-indent repl, NULL when a line's indentation cannot be known. The first
+ * line of old_string often starts after its indentation, while the others
+ * are copied with it: it has a pair of its own. */
+static char *reindent(const char *repl, const indent_t *first, const indent_t *v, int n)
 {
     strbuf b;
     sb_init(&b);
-    const char *p = repl;
-    int first = 1;
-    while (*p) {
+    int one = 1, ok = 1;
+    for (const char *p = repl; *p && ok;) {
         const char *nl = strchr(p, '\n');
-        size_t n = nl ? (size_t)(nl - p) : strlen(p);
-        if (first) shift_line(&b, p, n, f1, nf1, t1, nt1);
-        else shift_line(&b, p, n, f2, nf2, t2, nt2);
-        first = 0;
+        size_t len = nl ? (size_t)(nl - p) : strlen(p), w = lead_ws(p, len);
+        if (w == len || (w + 1 == len && p[w] == '\r')) {
+            sb_addn(&b, p + w, len - w); /* blank */
+        } else {
+            ok = (one && map_indent(&b, p, w, first, 1)) || map_indent(&b, p, w, v, n);
+            sb_addn(&b, p + w, len - w);
+        }
+        one = 0;
         if (!nl) break;
         sb_addc(&b, '\n');
         p = nl + 1;
     }
-    return sb_steal(&b);
+    if (ok) return sb_steal(&b);
+    sb_free(&b);
+    return NULL;
 }
 
 /* line-based fuzzy search; mode 0 trailing whitespace, 1 indentation */
@@ -646,18 +707,23 @@ static void fuzzy_matches(const char *text, const char *old, const char *repl, i
             r = withind;
         }
         if (indent) {
-            const tline_t *fo = &ol[first], *ft = &tl[i];
-            size_t lo = lead_ws(fo->s, fo->n), lt = lead_ws(ft->s, ft->n);
-            /* the second delta from the first other non-blank line */
-            const tline_t *ro = fo, *rt = ft;
-            for (int j = 1; j < span; j++)
-                if (trail_trim(ol[first + j].s, ol[first + j].n)) {
-                    ro = &ol[first + j];
-                    rt = &tl[i + j];
-                    break;
-                }
-            size_t rlo = lead_ws(ro->s, ro->n), rlt = lead_ws(rt->s, rt->n);
-            char *ri = reindent(r, fo->s, lo, ft->s, lt, ro->s, rlo, rt->s, rlt);
+            indent_t *v = xcalloc((size_t)span, sizeof(*v));
+            int nv = 0;
+            indent_t f1 = {ol[first].s, tl[i].s, lead_ws(ol[first].s, ol[first].n), lead_ws(tl[i].s, tl[i].n)};
+            for (int j = 0; j < span; j++) {
+                const tline_t *o = &ol[first + j], *t = &tl[i + j];
+                if (!trail_trim(o->s, o->n)) continue;
+                /* a first line without indentation is the cut-off one */
+                if (!j && span > 1 && !f1.nf) continue;
+                v[nv++] = (indent_t){o->s, t->s, lead_ws(o->s, o->n), lead_ws(t->s, t->n)};
+            }
+            if (!nv) v[nv++] = f1;
+            char *ri = reindent(r, &f1, v, nv);
+            free(v);
+            if (!ri) { /* no match rather than a wrong one */
+                free(r);
+                continue;
+            }
             free(r);
             r = ri;
         }
@@ -768,14 +834,21 @@ done:
 
 /* apply one replacement to text. Returns the new text, or NULL with an
  * error message in *err (malloc'd). *count gets the replacements, *first_off
- * the byte offset of the first one in the new text, *first_len its length */
+ * the byte offset of the first one in the new text, *first_len its length,
+ * *fuzzy what differed when old_string did not match exactly (or NULL) */
 static char *apply_edit(const char *text, const char *old, const char *repl, int all, int *count,
-                        size_t *first_off, size_t *first_len, char **err)
+                        size_t *first_off, size_t *first_len, const char **fuzzy, char **err)
 {
     matches_t m = {0};
-    exact_matches(text, old, repl, &m);
     const char *how = NULL;
     int crlf = strstr(text, "\r\n") != NULL && !strchr(old, '\r');
+    {
+        /* a one-line old_string matches as it is, but new lines need the
+         * file's line endings */
+        char *r1 = crlf && !strchr(repl, '\r') ? lf_to_crlf(repl) : xstrdup(repl);
+        exact_matches(text, old, r1, &m);
+        free(r1);
+    }
     if (!m.n && crlf) {
         char *o2 = lf_to_crlf(old), *r2 = lf_to_crlf(repl);
         exact_matches(text, o2, r2, &m);
@@ -791,7 +864,7 @@ static char *apply_edit(const char *text, const char *old, const char *repl, int
         fuzzy_matches(text, old, repl, 1, crlf, &m);
         if (m.n) how = "indentation";
     }
-    (void)how;
+    if (fuzzy) *fuzzy = how;
     if (!m.n) {
         strbuf b;
         sb_init(&b);
@@ -841,6 +914,12 @@ static char *apply_edit(const char *text, const char *old, const char *repl, int
     return sb_steal(&o);
 }
 
+static void fuzzy_note(toolctx_t *c, const char *how)
+{
+    if (how) sb_printf(&c->out, "\n(old_string matched only after ignoring differences in %s; check that the "
+                                "result is right.)\n", how);
+}
+
 /* a numbered snippet of the changed region with 3 lines of context */
 static void edit_snippet(strbuf *b, const char *text, size_t off, size_t len)
 {
@@ -887,8 +966,9 @@ static int t_edit(toolctx_t *c, json_object *args, tool_t *t)
     int exists = file_exists(abs);
     if (!*old) {
         if (exists) {
-            text = file_read(abs, NULL);
-            if (text && *text) {
+            text = read_for_change(c, abs, pp);
+            if (!text) goto out;
+            if (*text) {
                 tool_err(c, "old_string is empty but %s exists and is not empty. Give the exact text "
                             "to replace in old_string, or use write to replace the whole file.", pp);
                 goto out;
@@ -908,15 +988,13 @@ static int t_edit(toolctx_t *c, json_object *args, tool_t *t)
         goto out;
     }
     if (must_have_read(c, abs, pp) < 0) goto out;
-    text = file_read(abs, NULL);
-    if (!text) {
-        tool_err(c, "Cannot read %s: %s", pp, strerror(errno));
-        goto out;
-    }
+    text = read_for_change(c, abs, pp);
+    if (!text) goto out;
     int count = 0;
     size_t foff = 0, flen = 0;
     char *err = NULL;
-    res = apply_edit(text, old, nw, all, &count, &foff, &flen, &err);
+    const char *fz = NULL;
+    res = apply_edit(text, old, nw, all, &count, &foff, &flen, &fz, &err);
     if (!res) {
         tool_err(c, "%s: %s", pp, err);
         free(err);
@@ -931,6 +1009,7 @@ static int t_edit(toolctx_t *c, json_object *args, tool_t *t)
     tool_out(c, "Edited %s: %d replacement%s (+%d -%d lines). The changed region now reads:", pp,
              count, count == 1 ? "" : "s", add, rem);
     edit_snippet(&c->out, res, foff, flen);
+    fuzzy_note(c, fz);
     append_lsp(c, abs);
     finish_out(c);
     c->summary = xasprintf("%s +%d -%d", pp, add, rem);
@@ -977,11 +1056,8 @@ static int t_multiedit(toolctx_t *c, json_object *args, tool_t *t)
     int exists = file_exists(abs);
     if (exists) {
         if (must_have_read(c, abs, pp) < 0) goto out;
-        text = file_read(abs, NULL);
-        if (!text) {
-            tool_err(c, "Cannot read %s: %s", pp, strerror(errno));
-            goto out;
-        }
+        text = read_for_change(c, abs, pp);
+        if (!text) goto out;
     } else {
         /* a new file: the first edit must create it */
         json_object *e0 = json_object_array_get_idx(edits, 0);
@@ -995,6 +1071,7 @@ static int t_multiedit(toolctx_t *c, json_object *args, tool_t *t)
     cur = xstrdup(text);
     int total = 0;
     size_t foff = (size_t)-1, flen = 0;
+    const char *how = NULL;
     for (int i = 0; i < nedits; i++) {
         json_object *e = json_object_array_get_idx(edits, i);
         const char *old = targ(e, K_OLD);
@@ -1023,8 +1100,9 @@ static int t_multiedit(toolctx_t *c, json_object *args, tool_t *t)
         }
         int n = 0;
         size_t o1 = 0, l1 = 0;
+        const char *fz = NULL;
         char *err = NULL;
-        char *r = apply_edit(cur, old, nw, jbool(e, "replace_all", 0), &n, &o1, &l1, &err);
+        char *r = apply_edit(cur, old, nw, jbool(e, "replace_all", 0), &n, &o1, &l1, &fz, &err);
         if (!r) {
             tool_err(c, "Edit %d of %d failed: %s\nNo edits were applied; fix this edit and send all "
                         "of them again.", i + 1, nedits, err);
@@ -1034,6 +1112,7 @@ static int t_multiedit(toolctx_t *c, json_object *args, tool_t *t)
         free(cur);
         cur = r;
         total += n;
+        if (fz) how = fz;
         if (foff == (size_t)-1 || o1 < foff) foff = o1, flen = l1;
     }
     if (!strcmp(cur, text) && exists) {
@@ -1048,6 +1127,7 @@ static int t_multiedit(toolctx_t *c, json_object *args, tool_t *t)
         sb_add(&c->out, " The changed region now reads:");
         edit_snippet(&c->out, cur, foff, flen);
     }
+    fuzzy_note(c, how);
     append_lsp(c, abs);
     finish_out(c);
     c->summary = xasprintf("%s %d edits +%d -%d", pp, nedits, add, rem);
@@ -1137,7 +1217,11 @@ static void ls_walk(ls_t *l, const char *dir, const char *rel, int depth, int ma
 {
     int n;
     dent_t *v = read_dir(dir, &n, 1);
-    if (!v) return;
+    if (!v) {
+        for (int k = 0; k < depth; k++) sb_add(&l->out, "  ");
+        sb_printf(&l->out, "(cannot be read: %s)\n", strerror(errno));
+        return;
+    }
     for (int i = 0; i < n && !l->truncated; i++) {
         if (l->cancel && *l->cancel) break;
         char *r = *rel ? xasprintf("%s/%s", rel, v[i].name) : xstrdup(v[i].name);
@@ -1158,7 +1242,8 @@ static void ls_walk(ls_t *l, const char *dir, const char *rel, int depth, int ma
                 int sn;
                 dent_t *sv = read_dir(sub, &sn, 1);
                 free_dents(sv, sn);
-                sb_printf(&l->out, "%s/ (%d entr%s)\n", v[i].name, sn, sn == 1 ? "y" : "ies");
+                if (sv) sb_printf(&l->out, "%s/ (%d entr%s)\n", v[i].name, sn, sn == 1 ? "y" : "ies");
+                else sb_printf(&l->out, "%s/ (cannot be read)\n", v[i].name);
             } else {
                 sb_printf(&l->out, "%s/\n", v[i].name);
                 ls_walk(l, sub, r, depth + 1, maxdepth);
@@ -1200,7 +1285,7 @@ static int t_ls(toolctx_t *c, json_object *args, tool_t *t)
     sb_init(&l.out);
     sb_printf(&l.out, "%s/\n", abs);
     ls_walk(&l, abs, "", 1, depth + 1);
-    if (l.count == 0) sb_add(&l.out, "  (empty)\n");
+    if (l.count == 0 && access(abs, R_OK | X_OK) == 0) sb_add(&l.out, "  (empty)\n");
     if (l.truncated)
         sb_printf(&l.out, "(listing stopped at %d entries; list a subdirectory or use glob to "
                           "narrow it down)\n", LS_MAX);
@@ -1420,6 +1505,7 @@ static int grep_rg(toolctx_t *c, gout_t *o, const char *pat, const char *base, c
     char ctxs[16];
     argv[k++] = "rg";
     argv[k++] = "--no-heading";
+    argv[k++] = "--no-messages"; /* an unreadable directory must not hide the matches */
     argv[k++] = "-n";
     argv[k++] = "--color";
     argv[k++] = "never";
@@ -1536,7 +1622,7 @@ static void grep_file(gwalk_t *g, const char *path)
         if (no) return;
     }
     size_t len;
-    char *data = file_read(path, &len);
+    char *data = tool_read(path, &len);
     if (!data) return;
     if (is_binary(data, len)) {
         free(data);
@@ -1670,7 +1756,8 @@ static int t_grep(toolctx_t *c, json_object *args, tool_t *t)
         if (!literal) regfree(&g.re);
     }
     if (!o.matches) {
-        tool_out(c, "No matches found for %s.", pat);
+        tool_out(c, "No matches found for %s. (Hidden files, build directories and files .gitignore names are not "
+                    "searched; use grep in bash for those.)", pat);
     } else {
         sb_add(&c->out, o.out.s);
         if (o.truncated)
@@ -1778,7 +1865,7 @@ void tools_fs_register(void)
     tools_register(tool_new(
         "grep",
         "Search file contents with a regular expression (ripgrep syntax). Returns matching lines "
-        "with line numbers, grouped by file. Use include to limit the files (\"*.c\", "
+        "with line numbers, grouped by file. Hidden files and those in .gitignore are skipped. Use include to limit the files (\"*.c\", "
         "\"*.{ts,tsx}\") and literal_text for plain text that contains characters like ( [ . *.",
         "{\"type\":\"object\",\"properties\":{"
         "\"pattern\":{\"type\":\"string\",\"description\":\"Regular expression to search for\"},"

@@ -89,6 +89,9 @@ void wrap_text(const char *text, int w, strlist *out);
 /* ---- files and paths --------------------------------------------------- */
 /* whole file, NUL terminated; NULL with errno set on failure */
 char *file_read(const char *path, size_t *len);
+/* the same for regular files only, EFBIG when larger than max bytes (0: as
+ * file_read) */
+char *file_read_max(const char *path, size_t *len, size_t max);
 /* write atomically (temporary file + rename), creating parent
  * directories, keeping the mode of an existing file; 0 or -1 (errno) */
 int file_write(const char *path, const char *data, size_t len);
@@ -160,6 +163,7 @@ typedef struct {
     int detached;
     int pid;
     int fd;
+    int left;       /* it ended, but processes it started held its output: they were ended */
 } proc_result;
 /* run argv (searched in PATH) in cwd with input on stdin (NULL: /dev/null),
  * in its own process group; kills the group on timeout (ms, 0 = none) or
@@ -183,6 +187,11 @@ int proc_run_setup(const char *const argv[], const char *cwd, const char *input,
                    void (*on_out)(void *ud, const char *s, size_t n), void *ud,
                    int (*setup)(const void *), const void *setup_ud, proc_result *r);
 void proc_result_free(proc_result *r);
+/* write all of p to the O_NONBLOCK descriptor fd: a program that does not
+ * read its input must not block us for ever. Fails (errno) after stall_ms
+ * without progress (ETIMEDOUT) or when stop says so (ECANCELED); *done:
+ * the bytes written */
+int fd_write_all(int fd, const char *p, size_t n, int stall_ms, int (*stop)(void *), void *ud, size_t *done);
 /* in a forked child: its own session and process group, without the
  * controlling terminal (so that /dev/tty cannot be opened and nothing can
  * push keys into the user's terminal with TIOCSTI). System calls only. */

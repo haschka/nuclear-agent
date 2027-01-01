@@ -1,6 +1,7 @@
 /* tools_web.c - network tools: fetch (HTML as Markdown), download,
  * web_search (DuckDuckGo), sourcegraph (public code search) */
 #define _GNU_SOURCE
+#include "access.h"
 #include "net.h"
 #include "tools.h"
 #include "util.h"
@@ -561,6 +562,27 @@ static int is_text_type(const char *ct)
            !strcmp(ct, "application/x-sh") || strstr(ct, "markdown");
 }
 
+/* GET, asking again when a redirect leads to another server; *url becomes
+ * the last one. -1 failed, -2 not allowed */
+static int get_moved(toolctx_t *c, const char *tool, const char **url, strlist *keep, const char *const *hdr,
+                     int timeout_ms, size_t max, http_resp *r)
+{
+    for (int hops = 0;; hops++) {
+        int rc = http_request("GET", *url, hdr, NULL, 0, timeout_ms, max, c->cancel, r);
+        if (rc < 0 || !r->moved || hops >= 5) return rc;
+        if (!url_ok(r->moved)) return rc;
+        char *pat = !strcmp(tool, "fetch") ? host_pattern(tool, r->moved) : xstrdup(tool);
+        char *det = xasprintf("%s\nredirects to another server:\n%s", *url, r->moved);
+        int ok = tool_confirm(c, tool, r->moved, det, DK_TEXT, pat);
+        free(det);
+        free(pat);
+        if (!ok) return -2;
+        sl_push(keep, r->moved);
+        *url = keep->v[keep->n - 1];
+        http_resp_free(r);
+    }
+}
+
 static int fetch_run(toolctx_t *c, json_object *args, tool_t *t)
 {
     (void)t;
@@ -585,19 +607,19 @@ static int fetch_run(toolctx_t *c, json_object *args, tool_t *t)
                          "text/plain;q=0.9,*/*;q=0.8",
                          "Accept-Language: en,*;q=0.5", NULL};
     http_resp r;
-    if (http_request("GET", url, hdr, NULL, 0, timeout * 1000, 5u << 20, c->cancel, &r) < 0) {
-        tool_err(c, "fetching %s failed: %s", url, r.err ? r.err : "unknown error");
+    strlist urls; /* keeps the strings */
+    sl_init(&urls);
+    int rc = get_moved(c, "fetch", &url, &urls, hdr, timeout * 1000, 5u << 20, &r);
+    if (rc == -2) { /* not allowed: said already */
         http_resp_free(&r);
+        sl_free(&urls);
         return -1;
     }
-    if (r.err && !(c->cancel && *c->cancel) && !r.truncated && !r.len) {
-        tool_err(c, "fetching %s failed: %s", url, r.err);
+    if (rc < 0 || (r.err && !r.truncated && !r.len) || (c->cancel && *c->cancel)) {
+        if (c->cancel && *c->cancel) tool_err(c, "cancelled");
+        else tool_err(c, "fetching %s failed: %s", url, r.err ? r.err : "unknown error");
         http_resp_free(&r);
-        return -1;
-    }
-    if (c->cancel && *c->cancel) {
-        tool_err(c, "cancelled");
-        http_resp_free(&r);
+        sl_free(&urls);
         return -1;
     }
     const char *ct = r.content_type;
@@ -620,12 +642,14 @@ static int fetch_run(toolctx_t *c, json_object *args, tool_t *t)
         free(md);
         free(body);
         http_resp_free(&r);
+    sl_free(&urls);
         return -1;
     }
     if (!html && !is_text_type(ct) && (ct || is_binary(r.body, r.len))) {
         tool_err(c, "%s is not text (content type %s, %zu bytes); use the download tool to save it",
                  url, ct ? ct : "unknown", r.len);
         http_resp_free(&r);
+    sl_free(&urls);
         return -1;
     }
     char *text = u8_sanitize(r.body, r.len);
@@ -638,6 +662,7 @@ static int fetch_run(toolctx_t *c, json_object *args, tool_t *t)
     strbuf o;
     sb_init(&o);
     sb_printf(&o, "URL: %s\nContent-Type: %s\n", url, ct ? ct : "unknown");
+    if (r.err && !r.truncated) sb_printf(&o, "[the connection broke (%s): this is only the first part]\n", r.err);
     if (r.truncated) sb_add(&o, "[the response was larger than 5 MB: only the start was read]\n");
     sb_addc(&o, '\n');
     sb_add(&o, body);
@@ -648,6 +673,7 @@ static int fetch_run(toolctx_t *c, json_object *args, tool_t *t)
     free(body);
     free(conv);
     http_resp_free(&r);
+    sl_free(&urls);
     return 0;
 }
 
@@ -705,9 +731,18 @@ static int download_run(toolctx_t *c, json_object *args, tool_t *t)
     int timeout = secs_arg(args, 300, 3600);
     http_resp r;
     size_t max = 200u << 20;
-    if (http_request("GET", url, NULL, NULL, 0, timeout * 1000, max + 1, c->cancel, &r) < 0 ||
-        (r.err && !r.truncated)) {
-        tool_err(c, "downloading %s failed: %s", url, r.err ? r.err : "unknown error");
+    strlist urls;
+    sl_init(&urls);
+    int rc = get_moved(c, "download", &url, &urls, NULL, timeout * 1000, max + 1, &r);
+    /* the questions may have been open for long */
+    if (!rc && access_check(c->agent, path, 1, &why) < 0) {
+        tool_err(c, "%s", why);
+        free(why);
+        rc = -2;
+    }
+    if (rc < 0 || (r.err && !r.truncated)) {
+        if (rc != -2) tool_err(c, "downloading %s failed: %s", url, r.err ? r.err : "unknown error");
+        sl_free(&urls);
         http_resp_free(&r);
         free(pretty);
         free(path);
@@ -727,6 +762,7 @@ static int download_run(toolctx_t *c, json_object *args, tool_t *t)
                  r.content_type ? r.content_type : "unknown type", path);
     }
     int err = c->is_error;
+    sl_free(&urls);
     http_resp_free(&r);
     free(pretty);
     free(path);

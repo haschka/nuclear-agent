@@ -108,6 +108,9 @@ static int word_in(const char *w, const char *const *set)
 
 static int seg_safe_words(const strlist *w);
 
+/* the one-letter option c, alone or joined with others */
+static int short_opt(const char *a, char c) { return a[0] == '-' && a[1] != '-' && strchr(a + 1, c) != NULL; }
+
 /* drop redirections (already checked by the caller) before judging */
 static int seg_safe(const strlist *in)
 {
@@ -145,15 +148,42 @@ static int seg_safe_words(const strlist *w)
     if (i >= w->n) return 1; /* only harmless assignments */
     const char *cmd = w->v[i];
     const char *base = path_base(cmd);
+    /* ./ls is the project's program, not the system's */
+    if (strchr(cmd, '/') && !str_starts(cmd, "/usr/bin/") && !str_starts(cmd, "/bin/")) return 0;
+    if (!strcmp(base, "uniq")) {
+        /* a second file name is written to */
+        int files = 0, rest = 0;
+        for (size_t k = i + 1; k < w->n; k++) {
+            const char *a = w->v[k];
+            if (!rest && !strcmp(a, "--")) rest = 1;
+            else if (!rest && (!strcmp(a, "-f") || !strcmp(a, "-s") || !strcmp(a, "-w"))) k++;
+            else if (rest || a[0] != '-' || !a[1]) files++;
+        }
+        return files < 2;
+    }
+    if (!strcmp(base, "printf") || !strcmp(base, "test") || !strcmp(base, "[")) {
+        /* -v takes a variable name, whose subscript the shell evaluates */
+        for (size_t k = i + 1; k < w->n; k++)
+            if (str_starts(w->v[k], "-v")) return 0;
+        return 1;
+    }
+    if (!strcmp(base, "less") || !strcmp(base, "more")) {
+        /* -o writes a log, + runs a command */
+        for (size_t k = i + 1; k < w->n; k++)
+            if (w->v[k][0] == '-' || w->v[k][0] == '+') return 0;
+        return 1;
+    }
     if (!strcmp(base, "rg")) {
         /* --pre runs a program on every file */
+        for (size_t k = i + 1; k < w->n; k++)
+            if (str_starts(w->v[k], "--hostname-bin")) return 0;
         for (size_t k = i + 1; k < w->n; k++)
             if (str_starts(w->v[k], "--pre") && !str_starts(w->v[k], "--pre-glob")) return 0;
         return 1;
     }
     if (!strcmp(base, "file")) {
         for (size_t k = i + 1; k < w->n; k++)
-            if (!strcmp(w->v[k], "-C") || !strcmp(w->v[k], "--compile")) return 0;
+            if (short_opt(w->v[k], 'C') || str_starts(w->v[k], "--c")) return 0;
         return 1;
     }
     if (word_in(base, simple)) return 1;
@@ -170,8 +200,8 @@ static int seg_safe_words(const strlist *w)
     }
     if (!strcmp(base, "sort") || !strcmp(base, "tree")) {
         for (size_t k = i + 1; k < w->n; k++)
-            if (!strcmp(w->v[k], "-o") || str_starts(w->v[k], "--output") ||
-                str_starts(w->v[k], "--compress-program"))
+            /* long options may be shortened, short ones joined (-uoF) */
+            if (short_opt(w->v[k], 'o') || str_starts(w->v[k], "--o") || str_starts(w->v[k], "--co"))
                 return 0;
         return 1;
     }
@@ -183,13 +213,7 @@ static int seg_safe_words(const strlist *w)
                 return 0;
         return 1;
     }
-    if (!strcmp(base, "make")) {
-        for (size_t k = i + 1; k < w->n; k++)
-            if (!strcmp(w->v[k], "-n") || !strcmp(w->v[k], "--dry-run") ||
-                !strcmp(w->v[k], "--just-print"))
-                return 1;
-        return 0;
-    }
+    /* not make -n: $(shell ...) and lines with + run all the same */
     if (!strcmp(base, "git")) {
         size_t k = i + 1;
         /* git -C dir / --no-pager before the subcommand; -c, --config-env and
@@ -209,8 +233,8 @@ static int seg_safe_words(const strlist *w)
         if (word_in(sub, ro)) {
             for (size_t j = k + 1; j < w->n; j++) {
                 const char *a = w->v[j];
-                if (str_starts(a, "--output") || str_starts(a, "--ext-diff") ||
-                    str_starts(a, "--open-files-in-pager") || (!strcmp(sub, "grep") && str_starts(a, "-O")))
+                if (str_starts(a, "--ou") || str_starts(a, "--ex") || str_starts(a, "--op") ||
+                    (!strcmp(sub, "grep") && short_opt(a, 'O')))
                     return 0;
             }
             return 1;
@@ -238,23 +262,26 @@ static int seg_safe_words(const strlist *w)
     return 0;
 }
 
-/* 1 if the command clearly changes nothing */
-static int command_is_safe(const char *cmd)
+/* the simple commands of a command line (the text between ; | & newlines and
+ * brackets) in segs; 0 when it holds something this does not follow:
+ * substitutions, comments, $'...', output into a file */
+static int split_command(const char *cmd, strlist *segs)
 {
     if (str_empty(cmd)) return 0;
     size_t n = strlen(cmd);
     char q = 0;
     size_t seg_start = 0;
-    int safe = 1;
-    for (size_t i = 0; i <= n && safe; i++) {
+    for (size_t i = 0; i <= n; i++) {
         char ch = i < n ? cmd[i] : 0;
+        char nx = i + 1 < n ? cmd[i + 1] : 0;
         if (q) {
             if (ch == q) q = 0;
-            else if (q == '"' && ch == '\\' && i + 1 < n) i++;
-            else if (q == '"' && (ch == '`' || (ch == '$' && cmd[i + 1] == '('))) return 0;
+            else if (q == '"' && ch == '\\' && nx) i++;
+            else if (q == '"' && (ch == '`' || (ch == '$' && (nx == '(' || nx == '{' || nx == '[')))) return 0;
+            if (!ch) return 0; /* no closing quote */
             continue;
         }
-        if (ch == '\\' && i + 1 < n) {
+        if (ch == '\\' && nx) {
             i++;
             continue;
         }
@@ -263,38 +290,67 @@ static int command_is_safe(const char *cmd)
             continue;
         }
         if (ch == '`') return 0;
-        if (ch == '$' && i + 1 < n && cmd[i + 1] == '(') return 0;
-        if ((ch == '<' || ch == '>') && i + 1 < n && cmd[i + 1] == '(') return 0;
+        if (ch == '$' && nx && strchr("({['\"", nx)) return 0;
+        /* a comment: quotes in it mean nothing */
+        if (ch == '#' && (i == 0 || strchr(" \t\n;|&()", cmd[i - 1]))) return 0;
+        if ((ch == '<' || ch == '>') && nx == '(') return 0;
         if (ch == '>') {
             /* allowed: 2>/dev/null, 2>&1, >/dev/null, &>/dev/null */
+            static const char ends[] = " \t\n;|&)";
             const char *r = cmd + i + 1;
             if (*r == '>') r++;
-            if (*r == '&' && isdigit((unsigned char)r[1])) {
+            if (*r == '&' && isdigit((unsigned char)r[1]) && strchr(ends, r[2])) {
                 i = (size_t)(r - cmd) + 1;
                 continue;
             }
             while (*r == ' ') r++;
-            if (str_starts(r, "/dev/null")) {
+            if (str_starts(r, "/dev/null") && strchr(ends, r[9])) {
                 i = (size_t)(r - cmd) + 8;
                 continue;
             }
             return 0;
         }
-        int sep = ch == 0 || ch == '|' || ch == ';' || ch == '&' || ch == '\n' || ch == '(' ||
-                  ch == ')' || ch == '{' || ch == '}';
-        if (sep) {
-            strlist w;
-            sl_init(&w);
-            seg_words(cmd + seg_start, i - seg_start, &w);
-            /* a trailing "2" of "2>/dev/null" is already skipped above, but a
-             * digit word left before a redirection is harmless */
-            if (w.n && !seg_safe(&w)) safe = 0;
-            sl_free(&w);
+        if (ch == 0 || strchr("|;&\n(){}", ch)) {
+            char *s = xstrndup(cmd + seg_start, i - seg_start);
+            str_trim(s);
+            /* "&>/dev/null" leaves a redirection alone */
+            if (*s && *s != '>') sl_push_own(segs, s);
+            else free(s);
             seg_start = i + 1;
         }
     }
-    if (q) return 0;
+    return 1;
+}
+
+static int segment_is_safe(const char *s)
+{
+    strlist w;
+    sl_init(&w);
+    seg_words(s, strlen(s), &w);
+    int ok = !w.n || seg_safe(&w);
+    sl_free(&w);
+    return ok;
+}
+
+/* 1 if the command clearly changes nothing */
+static int command_is_safe(const char *cmd)
+{
+    strlist segs;
+    sl_init(&segs);
+    int safe = split_command(cmd, &segs);
+    for (size_t i = 0; i < segs.n && safe; i++) safe = segment_is_safe(segs.v[i]);
+    sl_free(&segs);
     return safe;
+}
+
+int command_allowed(const char *cmd, int (*match)(void *ud, const char *s), void *ud)
+{
+    strlist segs;
+    sl_init(&segs);
+    int ok = split_command(cmd, &segs) && segs.n;
+    for (size_t i = 0; i < segs.n && ok; i++) ok = match(ud, segs.v[i]) || segment_is_safe(segs.v[i]);
+    sl_free(&segs);
+    return ok;
 }
 
 /* "bash:git commit *", "bash:make *" */
@@ -347,7 +403,8 @@ static int timeout_arg(json_object *args)
         if (ms > 0) t = (ms + 999) / 1000;
     }
     if (t <= 0) return DEFAULT_TIMEOUT_S;
-    if (t > MAX_TIMEOUT_S) t = (t + 999) / 1000; /* milliseconds */
+    /* far too long for seconds: milliseconds (3600 is an hour, cut below) */
+    if (t >= 10000) t = (t + 999) / 1000;
     if (t > MAX_TIMEOUT_S) t = MAX_TIMEOUT_S;
     if (t < 1) t = 1;
     return (int)t;
@@ -371,7 +428,14 @@ static char *agent_tmpdir(agent_t *a)
  * reached from the sandbox. The strings it adds are kept in keep. */
 static const char **shell_argv_env(const char *script, const char *tmpenv, int confined, strlist *keep)
 {
-    const char **argv = xcalloc(ARRAY_LEN(env_add) + 14, sizeof(char *));
+    /* variables that hold the keys of model and MCP servers: a command has
+     * no use for them, and its output goes to a model */
+    strlist secrets;
+    sl_init(&secrets);
+    conf_secret_vars(&secrets);
+    size_t sec0 = keep->n;
+    for (size_t i = 0; i < secrets.n; i++) sl_push(keep, secrets.v[i]);
+    const char **argv = xcalloc(ARRAY_LEN(env_add) + 14 + 2 * secrets.n, sizeof(char *));
     int k = 0;
     argv[k++] = "env";
     char *disp = NULL, *xa = NULL;
@@ -391,12 +455,17 @@ static const char **shell_argv_env(const char *script, const char *tmpenv, int c
             argv[k++] = unset[i];
         }
     }
+    for (size_t i = 0; i < secrets.n; i++) {
+        argv[k++] = "-u";
+        argv[k++] = keep->v[sec0 + i];
+    }
     for (int i = 0; env_add[i]; i++) argv[k++] = env_add[i];
     if (tmpenv) argv[k++] = tmpenv;
     argv[k++] = shell_name();
     argv[k++] = "-c";
     argv[k++] = script;
     argv[k] = NULL;
+    sl_free(&secrets);
     return argv;
 }
 
@@ -454,7 +523,7 @@ static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
     char cwdfile[] = "/tmp/na-cwd-XXXXXX";
     int fd = mkstemp(cwdfile);
     if (fd >= 0) close(fd);
-    char *script = fd >= 0 ? xasprintf("%s\n__na_rc=$?\npwd -P >| '%s' 2>/dev/null\nexit $__na_rc\n",
+    char *script = fd >= 0 ? xasprintf("%s\n\n__na_rc=$?\npwd -P >| '%s' 2>/dev/null\nexit $__na_rc\n",
                                        cmd, cwdfile)
                            : xstrdup(cmd);
     char *tmpenv = tmpenv_of(c);
@@ -531,6 +600,9 @@ static int bash_run(toolctx_t *c, json_object *args, tool_t *t)
         free(f);
         free(dir);
     }
+    if (r.left)
+        sb_add(&o, "[a process the command left in the background still held its output: it was ended. Start "
+                   "servers and other long-running programs with run_in_background]\n");
     if (r.truncated) sb_add(&o, "[output too large: the end was discarded]\n");
     if (r.timed_out)
         sb_printf(&o, "[timed out after %d s; use run_in_background for long-running commands]\n",
@@ -1064,6 +1136,9 @@ static int job_output_run(toolctx_t *c, json_object *args, tool_t *t)
         sb_add(&o, tr);
         free(tr);
         if (o.s[o.len - 1] != '\n') sb_addc(&o, '\n');
+        if (strlen(shown) > out_max())
+            sb_printf(&o, "[the middle was left out; the job's whole output is in %s: use grep or view with an "
+                          "offset on it]\n", path);
     } else {
         sb_add(&o, text && *text && have_re ? "(no new line matches the filter)\n" : "(no new output)\n");
     }

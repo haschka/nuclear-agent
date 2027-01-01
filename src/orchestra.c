@@ -21,6 +21,8 @@
  * The main agent's conversation is what the user sees in every mode; in
  * the ensemble mode it holds the user's messages and the final answers. */
 #define _GNU_SOURCE
+#include "access.h"
+#include "lsp.h"
 #include "agent.h"
 #include "diff.h"
 #include "tools.h"
@@ -785,6 +787,22 @@ int orch_stop_subagent(agent_t *parent, int id, char **msg)
  * private copies of the project
  * ====================================================================== */
 
+/* every line of cp's errors is about a file that may not be read */
+static int only_unreadable(const char *out)
+{
+    int ok = 0;
+    for (const char *p = out; p && *p;) {
+        size_t n = strcspn(p, "\n");
+        char *s = xstrndup(p, n);
+        int hit = str_ends(s, "Permission denied") && (strstr(s, "for reading") || strstr(s, "cannot access"));
+        free(s);
+        if (n && !hit) return 0;
+        ok |= hit;
+        p += n + (p[n] != 0);
+    }
+    return ok;
+}
+
 static char *make_copy(const char *src, int k, char **err)
 {
     app_lock();
@@ -808,9 +826,15 @@ static char *make_copy(const char *src, int k, char **err)
     proc_result_free(&r);
     mkdir_p(dir);
     char *from = xasprintf("%s/.", src);
-    const char *cp[] = {"cp", "-a", "--reflink=auto", from, dir, NULL};
+    const char *cp[] = {"env", "LC_ALL=C", "cp", "-a", "--reflink=auto", from, dir, NULL};
     int rc = proc_run(cp, NULL, NULL, 600000, 65536, NULL, NULL, NULL, &r);
     free(from);
+    if (rc == 0 && r.status == 1 && only_unreadable(r.out)) {
+        /* the agents could not read these in the project either */
+        static int told;
+        if (!told++ && A.main) agent_note(A.main, 0, "Not in the agents' copies (no permission to read): %s", r.out);
+        r.status = 0;
+    }
     if (rc < 0 || r.status) {
         *err = xasprintf("copying the project failed: %s", r.out ? r.out : "");
         proc_result_free(&r);
@@ -854,7 +878,8 @@ static void tree_walk(const char *root, const char *other, const char *rel, strl
                 if (!path_ignored_dir(e->d_name)) tree_walk(root, other, r, out, deleted_pass);
             } else if (S_ISREG(st.st_mode)) {
                 if (deleted_pass) {
-                    if (!file_exists(q)) sl_push_own(out, xasprintf("D %s", r));
+                    /* one that could not be copied was not deleted */
+                    if (!file_exists(q) && access(p, R_OK) == 0) sl_push_own(out, xasprintf("D %s", r));
                 } else if (!file_exists(q)) {
                     sl_push_own(out, xasprintf("A %s", r));
                 } else if (!same_file(p, q)) {
@@ -969,7 +994,10 @@ static void copy_changes(const char *orig, const char *copy, strlist *all)
     for (size_t i = 0; i < E.base.n; i++) {
         const char *t = strchr(E.base.v[i], '\t');
         char *rel = xstrndup(E.base.v[i], (size_t)(t - E.base.v[i]));
-        if (!mf_find(&cm, rel)) sl_push_own(all, xasprintf("D %s", rel));
+        char *op = path_join(orig, rel);
+        /* one that could not be copied was not deleted */
+        if (!mf_find(&cm, rel) && (!file_exists(op) || access(op, R_OK) == 0)) sl_push_own(all, xasprintf("D %s", rel));
+        free(op);
         free(rel);
     }
     sl_free(&cm);
@@ -998,7 +1026,7 @@ static void tree_changes_ex(const char *orig, const char *copy, strlist *out, st
         strbuf in;
         sb_init(&in);
         for (size_t i = 0; i < all.n; i++) sb_printf(&in, "%s\n", all.v[i] + 2);
-        const char *argv[] = {"git", "check-ignore", "--stdin", NULL};
+        const char *argv[] = {"git", "-c", "core.fsmonitor=false", "check-ignore", "--stdin", NULL};
         proc_result r;
         if (proc_run(argv, orig, in.s, 30000, 1 << 20, NULL, NULL, NULL, &r) == 0 && r.out) {
             char *save = NULL;
@@ -1120,6 +1148,7 @@ int orch_apply_copy(agent_t *main, const char *copy_root, const char *what, int 
     sl_init(&skipped);
     sl_init(&conflicts);
     tree_changes_ex(A.cwd, copy_root, &ch, &skipped, &conflicts);
+    int conflicts_seen = conflicts.n > 0;
     if (conflicts.n) {
         strbuf b;
         sb_init(&b);
@@ -1158,6 +1187,7 @@ int orch_apply_copy(agent_t *main, const char *copy_root, const char *what, int 
         free(sum);
         free(d);
     }
+    else if (!conflicts_seen) applied = 2;
     sl_free(&ch);
     return applied;
 }
@@ -1357,14 +1387,12 @@ static void *check_thread(void *p)
             if (src) file_write(dst, src, len);
             free(src);
             const char *argv[] = {"sh", name, NULL};
-            rc = proc_run(argv, c->dir, NULL, CF.ensemble.check_timeout * 1000, 1 << 18, &A.main->cancel, NULL,
-                          NULL, &r);
+            rc = access_run(c->dir, argv, CF.ensemble.check_timeout, 1 << 18, &A.main->cancel, &r);
             free(dst);
             free(name);
         } else {
             const char *argv[] = {"sh", "-c", CF.ensemble.test_command, NULL};
-            rc = proc_run(argv, c->dir, NULL, CF.ensemble.check_timeout * 1000, 1 << 18, &A.main->cancel, NULL,
-                          NULL, &r);
+            rc = access_run(c->dir, argv, CF.ensemble.check_timeout, 1 << 18, &A.main->cancel, &r);
         }
         int ok = rc == 0 && r.status == 0 && !r.timed_out;
         c->res[k] = xstrdup(r.timed_out ? "timeout" : ok ? "pass" : "FAIL");
@@ -1493,6 +1521,16 @@ static void run_checks(agent_t *main)
     app_wake();
 }
 
+/* the language servers that looked at the private copies */
+static void stop_copy_servers(void)
+{
+    app_lock();
+    char *d = A.session_id ? xasprintf("%s/work/%s", data_dir(), A.session_id) : NULL;
+    app_unlock();
+    if (d) lsp_stop_under(d);
+    free(d);
+}
+
 /* the candidates for the judge: in a random order (judges favour
  * positions), identical changes merged and counted (agreement is a vote),
  * with the results of the checks */
@@ -1501,8 +1539,19 @@ static char *judge_candidates_text(void)
     int n = E.nworkers;
     char **ans = xcalloc((size_t)n, sizeof(char *)), **diff = xcalloc((size_t)n, sizeof(char *));
     int *same = xcalloc((size_t)n, sizeof(int)), *agree = xcalloc((size_t)n, sizeof(int));
+    /* all of it in about half of the judge's context */
+    size_t room = E.judge ? (size_t)ep_context(E.judge->ep) * 3 / 2 / (size_t)(2 * n) : 20000;
+    if (room < 2000) room = 2000;
     for (int i = 0; i < n; i++) {
         ans[i] = worker_answer(E.workers[i], i, &diff[i]);
+        char *cut = str_truncate_middle(ans[i], room);
+        free(ans[i]);
+        ans[i] = cut;
+        if (diff[i]) {
+            cut = str_truncate_middle(diff[i], room);
+            free(diff[i]);
+            diff[i] = cut;
+        }
         same[i] = -1;
     }
     for (int i = 0; i < n; i++) {
@@ -1759,6 +1808,11 @@ static void live_apply(agent_t *main)
             if (run) w->cancel = 1;
         } else if (!strcmp(s->action, "fork") && CF.ensemble.isolation == ISO_COPY && f >= 0) {
             agent_note(main, 0, "The judge forks worker %d from worker %d: %s", i + 1, f + 1, s->message);
+            if (E.restarts[i] >= 3) {
+                agent_note(main, 0, "Worker %d was restarted three times already; it is not forked again.", i + 1);
+                continue;
+            }
+            E.restarts[i]++;
             join_worker(i, 1);
             char *cerr = NULL;
             char *dir = make_copy(E.workers[f]->copy_root, i + 1, &cerr);
@@ -1857,6 +1911,7 @@ static void run_live(agent_t *main, agent_t *j)
 
 static void *ensemble_thread(void *p)
 {
+    const char *fail = NULL; /* why there is no answer */
     (void)p;
     agent_t *main = A.main;
     int iso = CF.ensemble.isolation;
@@ -1917,9 +1972,11 @@ static void *ensemble_thread(void *p)
         manifest(A.cwd, &E.base);
         E.have_base = 1;
     }
-    for (int i = 0; i < E.nworkers; i++) {
-        char *name = xasprintf("worker %d (%s)", i + 1, eps.v[i]);
-        agent_t *w = agent_new(AK_WORKER, name, conf_endpoint(eps.v[i]),
+    int want = E.nworkers;
+    for (int e = 0; e < want; e++) {
+        int i = e - failed; /* workers without a copy are left out */
+        char *name = xasprintf("worker %d (%s)", i + 1, eps.v[e]);
+        agent_t *w = agent_new(AK_WORKER, name, conf_endpoint(eps.v[e]),
                                (iso == ISO_COPY ? AF_ISOLATED : AF_READONLY) | AF_NO_ASK | AF_NO_AGENT, main, A.cwd);
         free(name);
         if (iso == ISO_COPY) {
@@ -1927,13 +1984,14 @@ static void *ensemble_thread(void *p)
             agent_set_state(w, AS_WAITING, "copying the project");
             w->copy_root = make_copy(A.cwd, i + 1, &err);
             if (!w->copy_root) {
-                agent_note(main, 0, "worker %d: %s", i + 1, err);
+                agent_note(main, 0, "Worker on %s left out: %s", eps.v[e], err);
+                agent_set_state(w, AS_ERROR, "no copy of the project");
                 free(err);
-                failed = 1;
-            } else {
-                free(w->cwd);
-                w->cwd = xstrdup(w->copy_root);
+                failed++;
+                continue;
             }
+            free(w->cwd);
+            w->cwd = xstrdup(w->copy_root);
         }
         strbuf wt;
         sb_init(&wt);
@@ -1958,9 +2016,15 @@ static void *ensemble_thread(void *p)
         E.workers[i] = w;
         app_unlock();
     }
+    app_lock();
+    E.nworkers = want - failed;
+    app_unlock();
     sb_free(&task);
     sl_free(&eps);
-    if (failed) goto out;
+    if (!E.nworkers) {
+        fail = "no worker could get a copy of the project";
+        goto out;
+    }
 
     endpoint_t *jep = CF.ensemble.judge ? conf_endpoint(CF.ensemble.judge) : NULL;
     if (!jep) jep = &CF.eps[CF.default_ep];
@@ -2014,6 +2078,16 @@ static void *ensemble_thread(void *p)
         if (main->cancel) goto out;
     }
 
+    {
+        int any = 0;
+        for (int i = 0; i < E.nworkers; i++) any |= E.workers[i]->result && *E.workers[i]->result;
+        if (!any) {
+            fail = "no worker got an answer from its model (see the notes of the workers)";
+            for (int i = 0; i < E.nworkers; i++)
+                if (E.workers[i]->error) agent_note(main, 0, "Worker %d: %s", i + 1, E.workers[i]->error);
+            goto out;
+        }
+    }
     /* execution-based evidence for the judge */
     if (iso == ISO_COPY) run_checks(main);
     if (main->cancel) goto out;
@@ -2061,18 +2135,40 @@ static void *ensemble_thread(void *p)
     j->running = 0;
     app_unlock();
     if (main->cancel) goto out;
-    int vote = j->vote;
+    if (j->vote < 1 || j->vote > E.nworkers) {
+        /* some models only write it */
+        agent_push(j, msg_user("You have not voted: your choice counts only through the vote tool. Call it now with "
+                               "the number of the best candidate and your reason, then repeat your final answer.",
+                               NULL, 0));
+        app_lock();
+        j->running = 1;
+        app_unlock();
+        agent_run_turn(j);
+        app_lock();
+        j->running = 0;
+        app_unlock();
+        if (main->cancel) goto out;
+    }
+    int vote = j->vote, sure = 1;
     if (vote < 1 || vote > E.nworkers) {
-        agent_note(main, 0, "The judge did not vote for a valid candidate; taking candidate 1.");
-        vote = 1;
+        /* the evidence decides, else the first that answered; the user looks at it first */
+        sure = 0;
+        vote = 0;
+        for (int i = 0; i < E.nworkers; i++) {
+            if (!E.workers[i]->result || !*E.workers[i]->result) continue;
+            if (!vote || (E.passed && E.passed[i] > E.passed[vote - 1])) vote = i + 1;
+        }
+        agent_note(main, 0, "The judge did not vote for a valid candidate: candidate %d is taken%s.", vote,
+                   E.passed && E.passed[vote - 1] ? ", which passed the most checks" : "");
+        sure = E.passed && E.nchecks[vote - 1] && E.passed[vote - 1] == E.nchecks[vote - 1];
     }
     agent_t *win = E.workers[vote - 1];
-    agent_note(main, 0, "The judge voted for candidate %d (%s)%s%s", vote, win->name,
+    if (vote == j->vote) agent_note(main, 0, "The judge voted for candidate %d (%s)%s%s", vote, win->name,
                j->vote_reason && *j->vote_reason ? ": " : ".", j->vote_reason ? j->vote_reason : "");
     if (iso == ISO_COPY && win->copy_root) {
         set_phase(4, 0);
         char *what = xasprintf("candidate %d", vote);
-        orch_apply_copy(main, win->copy_root, what, CF.ensemble.auto_apply);
+        orch_apply_copy(main, win->copy_root, what, CF.ensemble.auto_apply && sure);
         free(what);
     }
     char *final = j->result ? xstrdup(j->result) : (win->result ? xstrdup(win->result) : NULL);
@@ -2088,7 +2184,11 @@ out:
     app_lock();
     main->running = 0;
     A.busy = 0;
-    main->state = main->cancel ? AS_CANCELLED : AS_IDLE;
+    main->state = main->cancel ? AS_CANCELLED : fail ? AS_ERROR : AS_IDLE;
+    if (fail && !main->cancel) {
+        free(main->error);
+        main->error = xstrdup(fail);
+    }
     pthread_cond_broadcast(&main->done_cv);
     free(E.text);
     E.text = NULL;
@@ -2128,7 +2228,9 @@ out:
     E.judge = NULL;
     app_unlock();
     if (main->cancel) agent_note(main, 0, "Cancelled.");
+    else if (fail) agent_note(main, 0, "The ensemble failed: %s", fail);
     session_save();
+    stop_copy_servers();
     app_wake();
     return NULL;
 }
@@ -2154,6 +2256,7 @@ void orch_submit(const char *text, const image_t *imgs, int nimgs)
         A.title = t;
         app_unlock();
     }
+    session_save_soon();
     if (A.mode == MODE_TEAM) {
         team_start(text, imgs, nimgs);
         return;

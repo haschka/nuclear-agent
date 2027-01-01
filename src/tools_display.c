@@ -314,7 +314,11 @@ static int display_run(toolctx_t *c, json_object *args, tool_t *t)
             return -1;
         }
         char *disp = xasprintf(":%d", dnum);
-        char *shot = xasprintf("%s/shot-%d.png", ddir, ++nshots);
+        /* not in /tmp: a command could put a link there first */
+        char *sdir = xasprintf("%s/outputs/%d", data_dir(), (int)getpid());
+        mkdir_p(sdir);
+        char *shot = xasprintf("%s/shot-%d.png", sdir, ++nshots);
+        free(sdir);
         char *xa = xasprintf("XAUTHORITY=%s", dauth);
         pthread_mutex_unlock(&dmu);
         const char *argv[] = {"env", xa, "import", "-display", disp, "-window", "root", shot, NULL};

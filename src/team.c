@@ -29,6 +29,7 @@
  * (later workers) when set; otherwise spread over the live endpoints and
  * their slots. Each step uses its endpoint's own sampling settings. */
 #define _GNU_SOURCE
+#include "access.h"
 #include "agent.h"
 
 #include <ctype.h>
@@ -237,8 +238,7 @@ static int run_check(const char *root, const char *rel, const char *const *dirs,
     const char *argv_cmd[] = {"sh", "-c", CF.team.test_command, NULL};
     const char *argv_sh[] = {"sh", script, NULL};
     proc_result r;
-    int rc = proc_run(cmd ? argv_cmd : argv_sh, root, NULL, CF.team.check_timeout * 1000, 1 << 18, &A.main->cancel,
-                      NULL, NULL, &r);
+    int rc = access_run(root, cmd ? argv_cmd : argv_sh, CF.team.check_timeout, 1 << 18, &A.main->cancel, &r);
     *status = rc < 0 ? 127 : r.timed_out ? 124 : r.status;
     strbuf b;
     sb_init(&b);
@@ -265,8 +265,9 @@ static void write_changes(const char *root, const char *const *dirs, int ndirs, 
         const char *st[] = {"git", "status", "--short", NULL};
         const char *df[] = {"git", "diff", NULL};
         proc_result a, b;
-        proc_run(st, root, NULL, 30000, 1 << 16, &A.main->cancel, NULL, NULL, &a);
-        proc_run(df, root, NULL, 30000, 1 << 20, &A.main->cancel, NULL, NULL, &b);
+        /* the directory's git configuration can name programs to run */
+        access_run(root, st, 30, 1 << 16, &A.main->cancel, &a);
+        access_run(root, df, 30, 1 << 20, &A.main->cancel, &b);
         t = xasprintf("# git status --short (it may include changes made before this run)\n%s\n# git diff\n%s",
                       a.out ? a.out : "", b.out ? b.out : "");
         proc_result_free(&a);
@@ -286,7 +287,9 @@ static void write_changes(const char *root, const char *const *dirs, int ndirs, 
  * rewrites notes.md; the test runs again. A failing test overrides DONE;
  * a manager that repeats its last task ends the candidate (no progress);
  * a worker cut off at its token limit gets its partial work summarized
- * into the notes. Lanes (endpoint slots) run candidates at once; the first
+ * into the notes. A check a model wrote can itself be wrong, and no
+ * candidate may change it: a manager reports it with CHECK, and a separate
+ * agent compares it with the task (see check_review). Lanes (endpoint slots) run candidates at once; the first
  * that passes stops all others, and a lane whose candidate ended starts a
  * new one that reads what the earlier candidates learned. */
 
@@ -301,6 +304,7 @@ static const char *const idea_brief[MAX_IDEAS] = {
 };
 
 #define NOTES_CAP 8000
+#define MAX_REVIEWS 2 /* complaints about check.sh looked at in a run */
 
 typedef struct {
     int k;            /* 1-based */
@@ -311,6 +315,7 @@ typedef struct {
     char *pdir;       /* the same folder in the project's ledger */
     agent_t *cur;     /* the agent working for it now (under the app lock) */
     int res, status, rounds, started, dirty; /* dirty: changed since its last test */
+    int check_gen;    /* C.check_gen at its last test */
     char *ended;      /* why it stopped without passing */
 } cand_t;
 
@@ -320,6 +325,7 @@ static struct {
     char *dir, *rel;               /* the project's ledger, and its path in the project */
     /* the preparation runs beside the first candidates (under the app lock) */
     int plan_done, check_done, ideas_done, expired;
+    int check_gen, reviews, reviewing; /* corrections of check.sh, complaints, one is running */
     agent_t *prep[MAX_IDEAS + 2];
     int nprep;
     long long deadline; /* ms, 0: none */
@@ -474,6 +480,7 @@ static void cand_test(cand_t *c, int final)
     /* the check may still be in the making */
     while (!final && !flag(&C.check_done) && !cand_stopped(c)) usleep(500 * 1000);
     if (!final && cand_stopped(c)) return;
+    c->check_gen = flag(&C.check_gen); /* before the copy: a newer check counts as not seen */
     cand_sync_ledger(c);
     c->dirty = 0;
     char *log = xasprintf("test-%d.log", c->rounds);
@@ -534,9 +541,12 @@ static void cand_summarize_cutoff(cand_t *c, agent_t *w)
 static char *parse_manager(const char *ans)
 {
     const char *p = ans;
+    int done = 0;
     while (*p) {
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '*' || *p == '#' || *p == '>' || *p == '`') p++;
-        if (!strncasecmp(p, "DONE", 4)) return NULL;
+        /* DONE alone on its line; "Done reading the log." says something else */
+        if (!strncasecmp(p, "DONE", 4) && p[4 + strspn(p + 4, " \t.!*`")] == '\n') done = 1;
+        if (!strncasecmp(p, "DONE", 4) && !p[4 + strspn(p + 4, " \t.!*`\r\n")]) done = 1;
         if (!strncasecmp(p, "TASK", 4)) {
             p += 4;
             while (*p == ':' || *p == '*' || *p == ' ') p++;
@@ -546,6 +556,7 @@ static char *parse_manager(const char *ans)
         if (!e) break;
         p = e + 1;
     }
+    if (done) return NULL; /* a TASK after it would count more */
     return xstrdup(ans); /* no marker: the whole answer is the task */
 }
 
@@ -557,6 +568,74 @@ static char *task_key(const char *t)
     for (const char *p = t; *p && b.len < 400; p++)
         if ((unsigned char)*p > ' ') sb_addc(&b, (char)tolower((unsigned char)*p));
     return sb_steal(&b);
+}
+
+/* the reason after "CHECK:" at the start of a manager's answer (it points
+ * into ans), or NULL */
+static const char *parse_check_complaint(const char *ans)
+{
+    ans += strspn(ans, " \t\r\n*#>`");
+    if (strncmp(ans, "CHECK", 5)) return NULL;
+    const char *p = ans + 5 + strspn(ans + 5, "* ");
+    return *p == ':' ? p + 1 + strspn(p + 1, "* ") : NULL;
+}
+
+/* A manager says that check.sh contradicts the task. An agent that has no
+ * part in any candidate decides, and corrects the script only then. Returns
+ * 1 when there is a check the candidate was not tested with yet. */
+static int check_review(cand_t *c, const char *why)
+{
+    int run = 0;
+    for (;;) {
+        app_lock();
+        int newer = C.check_gen > c->check_gen, busy = C.reviewing;
+        if (!newer && !busy && C.reviews < MAX_REVIEWS) {
+            C.reviewing = run = 1;
+            C.reviews++;
+        }
+        app_unlock();
+        if (newer) return 1;
+        if (run || !busy || cand_stopped(c)) break;
+        usleep(300 * 1000);
+    }
+    if (!run) return 0;
+    char *check = path_join(C.dir, "check.sh"), *task = path_join(C.dir, "task.md");
+    size_t l0 = 0, l1 = 0;
+    char *before = file_read(check, &l0);
+    char *pr = xasprintf(
+        "The script %s checks solutions of the task in %s. Someone whose solution fails it says that the "
+        "script is wrong:\n\n<complaint>\n%s\n</complaint>\n\n"
+        "Decide from the task and the project's documented interfaces alone; the complaint may be mistaken "
+        "or self-serving. Only if the script demands something that contradicts them, correct exactly that "
+        "in the script, so that it tests the right behaviour; otherwise leave it unchanged. Never remove a "
+        "test or make one weaker to let a solution pass, and change no other file. Your final message: "
+        "whether the script was wrong, and why.",
+        check, task, why);
+    agent_t *a = step_new("check review", c->ep, 0, NULL, pr, 0);
+    free(pr);
+    cand_step(c, a);
+    char *r = step_result(a), *name = xasprintf("check-review-%d.md", flag(&C.reviews));
+    file_put(C.dir, name, r);
+    cand_put(c, name, r); /* for the candidate's next manager */
+    free(name);
+    free(r);
+    char *after = file_read(check, &l1);
+    if (before && (!after || !l1 || cand_stopped(c))) {
+        file_write(check, before, l0); /* half done work does not count */
+        free(after);
+        after = NULL;
+    }
+    int changed = before && after && (l0 != l1 || memcmp(before, after, l0));
+    if (before) chmod(check, 0755);
+    app_lock();
+    if (changed) C.check_gen++;
+    C.reviewing = 0;
+    app_unlock();
+    free(before);
+    free(after);
+    free(check);
+    free(task);
+    return changed;
 }
 
 /* one candidate: its manager loop */
@@ -594,6 +673,9 @@ static void cand_run(cand_t *c, int restart)
                 write_changes(c->copy ? c->copy : A.cwd, dirs, strcmp(c->cdir, c->pdir) ? 2 : 1, "changes.diff");
             }
             char *ans;
+            /* only a check a model wrote, and not for ever */
+            int may_complain = has && !(CF.team.test_command && *CF.team.test_command) &&
+                               flag(&C.reviews) < MAX_REVIEWS;
             {
                 char *pr = xasprintf(
                     "You are the manager of candidate %d, round %d of %d. Read %s%s%s, the "
@@ -605,13 +687,19 @@ static void cand_run(cand_t *c, int restart)
                     "aimed at what the evidence shows is wrong; when the approach itself is the problem, the "
                     "task may be to replace it. Base it on the captured test output, not on what earlier "
                     "workers claim. Do not change anything yourself.\n\n"
-                    "Answer with TASK: <the task> on the first line and the task's details after it%s.",
+                    "Answer with TASK: <the task> on the first line and the task's details after it%s.%s",
                     c->k, c->rounds, CF.team.rounds, dfiles, idea ? ", the proposal it started from " : "",
                     idea ? idea : "", notes, c->cdir, c->cdir, c->rounds - 1,
                     has ? ", and the test log " : "", has ? c->cdir : "", has ? "/test-N.log (the newest N)" : "",
                     has ? "The candidate's test fails: the work is not done." : "There is no test: judge the "
                     "work yourself, and run it on examples to be sure.",
-                    has ? "" : ", or DONE on the first line when the task is fully solved");
+                    has ? "" : ", or DONE on the first line when the task is fully solved",
+                    may_complain ? "\n\nThe check script was written by a model and can be wrong. Workers cannot "
+                    "change it (every test uses the original), so never make that a task. If a failing "
+                    "test contradicts the task itself, answer instead with CHECK: on the first line, and "
+                    "then which test is wrong, what it demands and which words of the task or of the "
+                    "project's interfaces say otherwise; it is then reviewed. Earlier reviews are in "
+                    "check-review-N.md in the candidate's folder." : "");
                 if (*others) {
                     char *t = xasprintf("%s\n\nOther candidates work on the same task in other copies; their "
                                         "notes (findings, failures) are in %s. Use their facts, not their code.",
@@ -638,6 +726,21 @@ static void cand_run(cand_t *c, int restart)
                 free(nn);
             }
             free(others);
+            const char *why = may_complain ? parse_check_complaint(ans) : NULL;
+            if (why) {
+                int newer = check_review(c, why);
+                free(ans);
+                if (cand_stopped(c)) break;
+                if (newer) {
+                    cand_test(c, 0);
+                    if (c->res == CHECK_PASS) {
+                        cand_done(c);
+                        break;
+                    }
+                }
+                c->rounds--; /* no work was done: ask again (at most MAX_REVIEWS times a run) */
+                continue;
+            }
             task = parse_manager(ans);
             free(ans);
             if (!task) {
@@ -1111,6 +1214,7 @@ static void *team_thread(void *p)
         if (!passed) {
             int best = -2;
             for (int i = 0; i < C.n; i++) {
+                if (!C.c[i].started) continue;
                 int s = cand_score(&C.c[i]);
                 if (s > best) {
                     best = s;
@@ -1118,7 +1222,10 @@ static void *team_thread(void *p)
                 }
             }
         }
-        if (w < 0) goto out_files;
+        if (w < 0) {
+            agent_note(main, 0, "No candidate could be started.");
+            goto out_files;
+        }
         cand_t *c = &C.c[w];
         int applied = 1;
         if (c->copy) {
@@ -1140,6 +1247,7 @@ static void *team_thread(void *p)
             sb_printf(&b, "**Team result: FAILED.** None of %d candidates passed the test; candidate %d got "
                           "furthest (its last test exited with %d).\n\n",
                       C.n, c->k, c->status);
+        if (applied == 2) sb_add(&b, "It changed no files.\n\n");
         if (!applied) sb_printf(&b, "Its changes were **not applied**; they are in `%s`.\n\n", c->copy);
         char *wn = xasprintf("worker-%d.md", c->rounds);
         char *d = cand_read(c, wn);

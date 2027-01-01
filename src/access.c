@@ -333,6 +333,40 @@ sandbox_t *access_sandbox(agent_t *a)
     return sb;
 }
 
+int access_run(const char *dir, const char *const argv[], int timeout_s, size_t max_out, volatile int *cancel,
+               proc_result *r)
+{
+    sandbox_t *sb = NULL;
+    if (!CF.unconfined) {
+        const char *why = NULL;
+        if (!sandbox_available(&why)) {
+            memset(r, 0, sizeof(*r));
+            r->fd = -1;
+            r->out = xasprintf("not run: commands cannot be confined here (%s); --unconfined allows it", why);
+            return -1;
+        }
+        strlist rw, ro;
+        agent_dirs(NULL, &ro, &rw); /* the order: all of it is only readable here */
+        for (size_t i = 0; i < rw.n; i++) sl_push(&ro, rw.v[i]);
+        sl_free(&rw);
+        sl_init(&rw);
+        add_real(&rw, dir);
+        sb = sandbox_new(&rw, &ro);
+        sl_free(&rw);
+        sl_free(&ro);
+        if (!sb) {
+            memset(r, 0, sizeof(*r));
+            r->fd = -1;
+            r->out = xstrdup("not run: the directory is /, so nothing would be confined");
+            return -1;
+        }
+    }
+    int rc = proc_run_setup(argv, dir, NULL, timeout_s * 1000, max_out, cancel, NULL, NULL, NULL,
+                            sb ? sandbox_enter : NULL, sb, r);
+    sandbox_free(sb);
+    return rc;
+}
+
 /* ---- the request_access tool ------------------------------------------- */
 
 static int run_request_access(toolctx_t *c, json_object *args, tool_t *t)

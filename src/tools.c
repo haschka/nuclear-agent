@@ -6,6 +6,7 @@
 #include "access.h"
 #include "lsp.h"
 
+#include <errno.h>
 #include <ctype.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -410,6 +411,18 @@ char *tool_path_access(toolctx_t *c, const char *p, int write)
         return NULL;
     }
     return abs;
+}
+
+char *tool_read(const char *path, size_t *len)
+{
+    return file_read_max(path, len, TOOL_FILE_MAX);
+}
+
+const char *tool_read_error(int e)
+{
+    return e == EFBIG    ? "the file is over 64 MB; use bash (head, tail, sed -n, grep) to look at parts of it"
+           : e == EINVAL ? "not a regular file (a pipe, socket or device)"
+                         : strerror(e);
 }
 
 const char *targ(json_object *args, const char *const *names) { return jstr_any(args, names); }
@@ -859,8 +872,12 @@ static int run_todos(toolctx_t *c, json_object *args, tool_t *t)
     if (!arr) arr = jget(args, "items");
     if (arr && json_object_is_type(arr, json_type_string)) {
         json_object *p = jparse(json_object_get_string(arr), NULL);
-        if (p && json_object_is_type(p, json_type_array)) arr = p; /* leaked into args below */
-        if (p) json_object_object_add(args, "todos", p);
+        if (p && json_object_is_type(p, json_type_array)) {
+            arr = p;
+            json_object_object_add(args, "todos", p); /* args owns it, and frees the string */
+        } else if (p) {
+            json_object_put(p);
+        }
     }
     if (!arr || !json_object_is_type(arr, json_type_array)) {
         tool_err(c, "todos needs \"todos\": an array of {\"content\": \"...\", \"status\": "

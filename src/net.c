@@ -129,6 +129,35 @@ static CURLcode run_transfer(CURL *h, xfer_t *x)
     return rc;
 }
 
+static size_t url_server(const char *u, const char **host)
+{
+    const char *p = strstr(u, "://");
+    *host = p ? p + 3 : u;
+    size_t n = strcspn(*host, "/?#");
+    const char *at = memchr(*host, '@', n); /* user:password@ */
+    if (at) {
+        n -= (size_t)(at + 1 - *host);
+        *host = at + 1;
+    }
+    if (n > 4 && !strncasecmp(*host, "www.", 4)) {
+        *host += 4;
+        n -= 4;
+    }
+    /* the port of the scheme */
+    if (!strncasecmp(u, "http://", 7) && n > 3 && !memcmp(*host + n - 3, ":80", 3)) n -= 3;
+    if (!strncasecmp(u, "https://", 8) && n > 4 && !memcmp(*host + n - 4, ":443", 4)) n -= 4;
+    return n;
+}
+
+int url_same_server(const char *from, const char *to)
+{
+    const char *a, *b;
+    size_t na = url_server(from, &a), nb = url_server(to, &b);
+    if (na != nb || strncasecmp(a, b, na)) return 0;
+    int sa = !strncasecmp(from, "https://", 8), sb = !strncasecmp(to, "https://", 8);
+    return sa == sb || sb; /* never from https to http */
+}
+
 static int perform(const char *method, const char *url, const char *const *headers, const char *body,
                    size_t blen, long timeout_ms, long connect_s, long idle_s, xfer_t *x)
 {
@@ -146,8 +175,6 @@ static int perform(const char *method, const char *url, const char *const *heade
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     curl_easy_setopt(h, CURLOPT_USERAGENT, "nuclear-agent/" NA_VERSION);
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 8L);
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
@@ -178,9 +205,28 @@ static int perform(const char *method, const char *url, const char *const *heade
             curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)blen);
         }
     }
-    CURLcode rc = run_transfer(h, x);
     long status = 0;
-    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+    CURLcode rc;
+    for (int hops = 0;; hops++) {
+        rc = run_transfer(h, x);
+        status = 0;
+        curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+        char *to = NULL, *from = NULL;
+        if (rc != CURLE_OK || status < 300 || status > 399 || hops >= 8) break;
+        curl_easy_getinfo(h, CURLINFO_REDIRECT_URL, &to);
+        curl_easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &from);
+        if (!to || !from) break;
+        if (!url_same_server(from, to)) {
+            r->moved = xstrdup(to);
+            break;
+        }
+        char *next = xstrdup(to); /* setting the URL may free it */
+        curl_easy_setopt(h, CURLOPT_URL, next);
+        free(next);
+        if (status == 303) curl_easy_setopt(h, CURLOPT_HTTPGET, 1L);
+        sb_clear(&x->body);
+        x->decided = 0;
+    }
     r->status = status;
     int ret = 0;
     if (rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && (x->stopped || r->truncated))) {
@@ -213,11 +259,18 @@ int http_stream(const char *method, const char *url, const char *const *headers,
                 const char *body, size_t blen, int connect_timeout_s, int idle_timeout_s,
                 volatile int *cancel, http_chunk_fn fn, void *ud, http_resp *r)
 {
+    return http_stream_for(method, url, headers, body, blen, connect_timeout_s, idle_timeout_s, 0, cancel, fn, ud, r);
+}
+
+int http_stream_for(const char *method, const char *url, const char *const *headers,
+                    const char *body, size_t blen, int connect_timeout_s, int idle_timeout_s, int total_ms,
+                    volatile int *cancel, http_chunk_fn fn, void *ud, http_resp *r)
+{
     memset(r, 0, sizeof(*r));
     sl_init(&r->headers);
     xfer_t x = {.r = r, .max = 1 << 20, .cancel = cancel, .fn = fn, .ud = ud};
     sb_init(&x.body);
-    return perform(method, url, headers, body, blen, 0, connect_timeout_s, idle_timeout_s, &x);
+    return perform(method, url, headers, body, blen, total_ms, connect_timeout_s, idle_timeout_s, &x);
 }
 
 const char *http_header(const http_resp *r, const char *name)
@@ -235,6 +288,7 @@ void http_resp_free(http_resp *r)
     free(r->body);
     free(r->content_type);
     free(r->err);
+    free(r->moved);
     sl_free(&r->headers);
     memset(r, 0, sizeof(*r));
 }
@@ -292,8 +346,15 @@ static void sse_line(sse_parser *p, char *l, size_t n)
 void sse_feed(sse_parser *p, const char *s, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
-        if (s[i] == '\n') {
-            sse_line(p, p->line.s ? p->line.s : (char *)"", p->line.len);
+        int lf_of_crlf = s[i] == '\n' && p->cr;
+        p->cr = s[i] == '\r';
+        if (lf_of_crlf) continue;
+        if (s[i] == '\n' || s[i] == '\r') {
+            char *l = p->line.s ? p->line.s : (char *)"";
+            size_t len = p->line.len;
+            if (!p->begun && len >= 3 && !memcmp(l, "\xef\xbb\xbf", 3)) l += 3, len -= 3; /* a BOM */
+            p->begun = 1;
+            sse_line(p, l, len);
             sb_clear(&p->line);
         } else {
             sb_addc(&p->line, s[i]);

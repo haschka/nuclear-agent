@@ -99,6 +99,14 @@ void tool_live(toolctx_t *c, const char *s, size_t n);
  * agent, paths inside the project are mapped into its copy (malloc'd) */
 char *tool_path(toolctx_t *c, const char *p);
 /* a string argument under any of several names; NULL if none */
+/* whether every simple command of cmd is matched by match or only reads;
+ * never with substitutions or output into files */
+int command_allowed(const char *cmd, int (*match)(void *ud, const char *s), void *ud);
+/* a file for a tool: regular files up to TOOL_FILE_MAX only, NULL with
+ * errno set; tool_read_error says it for the model */
+#define TOOL_FILE_MAX ((size_t)64 << 20)
+char *tool_read(const char *path, size_t *len);
+const char *tool_read_error(int e);
 const char *targ(json_object *args, const char *const *names);
 /* when the model read a file (for the "read it before you edit it"
  * check): the agent's record, keyed by absolute path */

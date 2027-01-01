@@ -36,7 +36,7 @@ typedef struct {
     int prompt_tokens, completion_tokens, cached_tokens;
     long http_status;
     char *error;      /* NULL on success */
-    int retryable;    /* 429 / 5xx / connection lost before any output */
+    int retryable;    /* 429 / 5xx / connection lost before any output or within a tool call */
     int ctx_overflow; /* the server said the prompt is too long */
     int got_output;   /* any token arrived */
     int retry_after_s;

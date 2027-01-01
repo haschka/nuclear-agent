@@ -985,13 +985,19 @@ typedef struct {
     size_t off, len;
 } crow_t;
 
-static int composer_rows(int w, crow_t *rows, int max)
+static crow_t *composer_rows(int w, int *count)
 {
+    static crow_t *rows; /* only the UI thread comes here */
+    static int cap;
     const char *s = sb_str(&S.in);
     size_t n = S.in.len, i = 0, start = 0, brk = 0; /* brk: after the last space of the row */
     int nr = 0, col = 0;
     if (w < 1) w = 1;
-    while (i <= n && nr < max) {
+    while (i <= n) {
+        if (nr == cap) {
+            cap = cap ? cap * 2 : 64;
+            rows = xrealloc(rows, (size_t)cap * sizeof(*rows));
+        }
         if (i == n || s[i] == '\n') {
             rows[nr++] = (crow_t){start, i - start};
             if (i == n) break;
@@ -1016,7 +1022,8 @@ static int composer_rows(int w, crow_t *rows, int max)
         i += cl;
         if (s[i - 1] == ' ') brk = i;
     }
-    return nr;
+    *count = nr;
+    return rows;
 }
 
 static void draw_composer(int y, int x, int h, int w, int *cy, int *cx)
@@ -1038,8 +1045,8 @@ static void draw_composer(int y, int x, int h, int w, int *cy, int *cx)
         rows_y++;
         h--;
     }
-    crow_t rows[256];
-    int nr = composer_rows(S.in_w, rows, 256);
+    int nr;
+    crow_t *rows = composer_rows(S.in_w, &nr);
     /* the row with the cursor */
     int crow = nr - 1;
     for (int i = 0; i < nr; i++)
@@ -1071,6 +1078,7 @@ static void draw_composer(int y, int x, int h, int w, int *cy, int *cx)
             /* the region */
             size_t a = rows[i].off, b = rows[i].off + rows[i].len;
             size_t r0 = (size_t)ms > a ? (size_t)ms : a, r1 = (size_t)me < b ? (size_t)me : b;
+            if (r0 > b) r0 = b;
             int c = put_strn(yy, x + 2, S.in_w, sty(C_NORMAL), s + a, r0 > a ? r0 - a : 0);
             if (r1 > r0) c += put_strn(yy, x + 2 + c, S.in_w - c, sty(C_SELECTION), s + r0, r1 - r0);
             if (b > r1) put_strn(yy, x + 2 + c, S.in_w - c, sty(C_NORMAL), s + (r1 > a ? r1 : a), b - (r1 > a ? r1 : a));
@@ -1088,8 +1096,8 @@ static void draw_composer(int y, int x, int h, int w, int *cy, int *cx)
 /* w as passed to draw_composer */
 static int composer_height(int w)
 {
-    crow_t rows[256];
-    int nr = composer_rows(w - 3, rows, 256);
+    int nr;
+    composer_rows(w - 3, &nr);
     int h = nr < 1 ? 1 : nr;
     if (h > 10) h = 10;
     if (h > LINES / 3) h = LINES / 3 > 1 ? LINES / 3 : 1;
@@ -1128,6 +1136,37 @@ static void draw_conversation(int y, int x, int h, int w)
     }
 }
 
+/* what the user decides on must all be seen: characters that a terminal or
+ * the renderer would swallow, or that reorder the line, are written out */
+static char *reveal(const char *s)
+{
+    strbuf b;
+    sb_init(&b);
+    for (; s && *s;) {
+        unsigned char c = (unsigned char)*s;
+        size_t l = u8_len(s);
+        if (c == '\n' || c == '\t') {
+            sb_addc(&b, *s++);
+        } else if (c < 0x20 || c == 0x7f) {
+            sb_printf(&b, "^%c", c == 0x7f ? '?' : c + 64);
+            s++;
+        } else if (c == 0xc2 && (unsigned char)s[1] < 0xa0 && s[1]) {
+            sb_printf(&b, "<U+%04X>", (unsigned char)s[1]);
+            s += 2;
+        } else if (l == 3 && c == 0xe2 && (((unsigned char)s[1] == 0x80 && (((unsigned char)s[2] >= 0x8b && (unsigned char)s[2] <= 0x8f) ||
+                                                                       ((unsigned char)s[2] >= 0xa8 && (unsigned char)s[2] <= 0xae))) ||
+                                           ((unsigned char)s[1] == 0x81 && (unsigned char)s[2] >= 0xa0))) {
+            /* zero width and direction marks */
+            sb_printf(&b, "<U+%04X>", 0x2000 | ((unsigned char)s[1] & 0x3f) << 6 | ((unsigned char)s[2] & 0x3f));
+            s += 3;
+        } else {
+            sb_addn(&b, s, l);
+            s += l;
+        }
+    }
+    return sb_steal(&b);
+}
+
 /* the permission / question dialog */
 static void draw_perm(perm_req_t *r)
 {
@@ -1141,19 +1180,22 @@ static void draw_perm(perm_req_t *r)
     int maxh = LINES - 4;
     rlines_t det;
     rl_init(&det);
-    if (r->detail && *r->detail) {
-        if (r->detail_kind == DK_DIFF) diff_render(r->detail, w - 4, &det);
+    char *detail = r->detail ? reveal(r->detail) : NULL, *summary = reveal(r->summary);
+    if (detail && *detail) {
+        if (r->detail_kind == DK_DIFF) diff_render(detail, w - 4, &det);
         else if (r->detail_kind == DK_CODE) {
             const char *lang = !strcmp(r->tool, "bash") ? "sh"
                                : !strncmp(r->tool, "mcp_", 4) ? "json"
                                                                : lang_for_path(r->summary ? r->summary : "");
-            code_render(r->detail, lang, w - 4, 0, 1, &det);
+            code_render(detail, lang, w - 4, 0, 1, &det);
         }
-        else text_render(r->detail, w - 4, C_NORMAL, 0, &det);
+        else text_render(detail, w - 4, C_NORMAL, 0, &det);
     }
     rlines_t sum;
     rl_init(&sum);
-    text_render(r->summary ? r->summary : "", w - 4, r->is_question ? C_NORMAL : C_TOOL_ARG, r->is_question ? 0 : FX_BOLD, &sum);
+    text_render(summary, w - 4, r->is_question ? C_NORMAL : C_TOOL_ARG, r->is_question ? 0 : FX_BOLD, &sum);
+    free(detail);
+    free(summary);
     int nopt = (int)r->options.n;
     int q = r->is_question;
     /* rows that always show: the options, and a question's answer line */
@@ -3474,6 +3516,20 @@ static void cmd_tools(void)
     sl_free(&names);
 }
 
+/* the rendered lines of a conversation that is not shown any more (only
+ * this thread uses them) */
+static void drop_cache(agent_t *a)
+{
+    S.nvl = 0;
+    for (int i = 0; i < a->n; i++) {
+        msg_t *m = a->m[i];
+        if (!m->rcache) continue;
+        rl_free(m->rcache);
+        free(m->rcache);
+        m->rcache = NULL;
+    }
+}
+
 static void new_session(void)
 {
     if (A.busy) {
@@ -3489,6 +3545,7 @@ static void new_session(void)
     A.nfiles = 0;
     /* old agents stay allocated (pointers may be held), but are no longer
      * listed */
+    for (int i = 0; i < A.nagents; i++) drop_cache(A.agents[i]);
     A.nagents = 0;
     app_unlock();
     A.main = agent_new(AK_MAIN, "main", ep, 0, NULL, A.cwd);
@@ -3856,6 +3913,11 @@ static void background_command(void)
 
 static void cmd_sessions(void)
 {
+    if (A.busy) {
+        /* loading would take the conversation away under the running agent */
+        message(1, "A turn is running; cancel it first (C-g)");
+        return;
+    }
     strlist ids, titles, dates;
     sl_init(&ids);
     sl_init(&titles);
@@ -3950,16 +4012,22 @@ static void run_command(const char *c)
         }
     } else if (!strcmp(c, "cancel")) orch_cancel();
     else if (!strcmp(c, "agents")) {
+        /* other threads add agents: a copy of the list */
+        app_lock();
         int n = A.nagents;
-        char **items = xcalloc((size_t)n, sizeof(char *));
+        agent_t **ag = xcalloc((size_t)n + 1, sizeof(*ag));
+        for (int i = 0; i < n; i++) ag[i] = A.agents[i];
+        char **items = xcalloc((size_t)n + 1, sizeof(char *));
         int sel = 0;
         for (int i = 0; i < n; i++) {
-            agent_t *a = A.agents[i];
+            agent_t *a = ag[i];
             items[i] = xasprintf("%-40s %-10s %s", a->name, state_word(a->state), a->ep ? a->ep->name : "");
             if (a == S.view) sel = i;
         }
+        app_unlock();
         int k = menu("Agents", items, n, sel, NULL, NULL);
-        if (k >= 0) set_view(A.agents[k]);
+        if (k >= 0) set_view(ag[k]);
+        free(ag);
         for (int i = 0; i < n; i++) free(items[i]);
         free(items);
     } else if (!strcmp(c, "toggle-thinking")) S.think_all = !S.think_all;
@@ -4333,8 +4401,8 @@ static size_t line_end(size_t p)
 static int in_vertical(int dir)
 {
     int w = S.in_w > 2 ? S.in_w : COLS - 4;
-    crow_t rows[256];
-    int nr = composer_rows(w, rows, 256);
+    int nr;
+    crow_t *rows = composer_rows(w, &nr);
     int r = nr - 1;
     for (int i = 0; i < nr; i++)
         if (S.cur >= rows[i].off && S.cur <= rows[i].off + rows[i].len) {
@@ -4505,10 +4573,12 @@ static int composer_key(int k)
         if (S.mark >= 0) {
             size_t a = (size_t)S.mark < S.cur ? (size_t)S.mark : S.cur, b = (size_t)S.mark < S.cur ? S.cur : (size_t)S.mark;
             if (b > S.in.len) b = S.in.len;
-            kill_push(S.in.s + a, b - a, 0);
-            ui_copy(S.kills.v[S.kills.n - 1], 1);
+            if (b > a) {
+                kill_push(S.in.s + a, b - a, 0);
+                ui_copy(S.kills.v[S.kills.n - 1], 1);
+                message(0, "Copied");
+            }
             S.mark = -1;
-            message(0, "Copied");
         } else {
             run_command("copy-last-answer");
         }
@@ -4729,8 +4799,8 @@ static void on_mouse(void)
             if (r < 256 && S.side_rows[r]) set_view(S.side_rows[r]);
         } else if (e->y >= S.in_y && e->y < S.in_y + S.in_h) {
             /* put the cursor where clicked */
-            crow_t rows[256];
-            int nr = composer_rows(S.in_w, rows, 256);
+            int nr;
+            crow_t *rows = composer_rows(S.in_w, &nr);
             int r = e->y - S.in_y - (S.natt ? 1 : 0) + S.in_first;
             if (r >= 0 && r < nr) {
                 char *row = xstrndup(sb_str(&S.in) + rows[r].off, rows[r].len);
@@ -5215,10 +5285,20 @@ int app_run(void)
                 S.cur = S.in.len;
                 message(0, "The turn was cancelled: your waiting messages are back in the input");
             } else if (q.len) {
+                /* what is being typed stays */
+                char *draft = S.in.len ? xstrdup(S.in.s) : NULL;
+                size_t cur = S.cur;
+                long mark = S.mark;
                 sb_clear(&S.in);
                 sb_add(&S.in, q.s);
                 S.cur = S.in.len;
                 submit();
+                if (draft && !S.in.len) {
+                    sb_add(&S.in, draft);
+                    S.cur = cur;
+                    S.mark = mark;
+                }
+                free(draft);
             }
             sb_free(&q);
         }

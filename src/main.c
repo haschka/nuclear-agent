@@ -15,6 +15,7 @@
 #include "mcp.h"
 #include "net.h"
 #include "tools.h"
+#include "ui.h"
 
 #include <getopt.h>
 #include <limits.h>
@@ -22,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static void usage(FILE *f)
@@ -57,26 +59,70 @@ static void usage(FILE *f)
 
 /* ---- print mode -------------------------------------------------------- */
 
+static volatile sig_atomic_t interrupted;
+static void on_interrupt(int sig)
+{
+    interrupted = sig;
+    signal(sig, SIG_DFL); /* the second one ends the program at once */
+}
+
+/* text of models, tools and servers for a terminal: no control characters */
+static void put_clean(const char *s, FILE *f)
+{
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == 0xc2 && (unsigned char)s[1] >= 0x80 && (unsigned char)s[1] < 0xa0) s++; /* C1 */
+        else if (c >= 0x20 ? c != 0x7f : c == '\n' || c == '\t') fputc(c, f);
+    }
+}
+
+/* the index of the message after m (0 for NULL) */
+static int after(agent_t *a, const msg_t *m)
+{
+    int r = 0;
+    app_lock();
+    for (int i = a->n - 1; m && i >= 0 && !r; i--)
+        if (a->m[i] == m) r = i + 1;
+    app_unlock();
+    return r;
+}
+
 static int print_mode(const char *prompt, const image_t *imgs, int nimgs)
 {
     A.headless = 1;
     int color = isatty(2);
     agent_t *a = A.main;
+    /* C-c: the agents stop, their commands end, the session is saved */
+    signal(SIGINT, on_interrupt);
+    signal(SIGTERM, on_interrupt);
+    signal(SIGHUP, on_interrupt);
+    /* a continued session: only what is new (the system prompt may still be
+     * put in front, so an index would not do) */
+    msg_t *before = a->n ? a->m[a->n - 1] : NULL;
     orch_submit(prompt, imgs, nimgs);
-    int shown = 0;
+    int shown = after(a, before), told = 0;
     for (;;) {
         usleep(100 * 1000);
+        if (interrupted && !told) {
+            told = 1;
+            orch_cancel();
+        }
         app_lock();
         int busy = A.busy;
         /* report finished tool calls of every agent on stderr */
         for (int i = shown; i < a->n; i++) {
             msg_t *m = a->m[i];
             if (m->role == R_TOOL && m->status >= TS_OK) {
-                fprintf(stderr, "%s%s %s%s %s\n", color ? "\033[36m" : "", m->status == TS_OK ? "+" : "!",
-                        m->tool_name ? m->tool_name : "", color ? "\033[0m" : "", m->summary ? m->summary : "");
+                fprintf(stderr, "%s%s ", color ? "\033[36m" : "", m->status == TS_OK ? "+" : "!");
+                put_clean(m->tool_name, stderr);
+                fprintf(stderr, "%s ", color ? "\033[0m" : "");
+                put_clean(m->summary, stderr);
+                fputc('\n', stderr);
                 shown = i + 1;
             } else if (m->role == R_NOTE) {
-                fprintf(stderr, "%s%s%s\n", color ? "\033[2m" : "", sb_str(&m->content), color ? "\033[0m" : "");
+                fputs(color ? "\033[2m" : "", stderr);
+                put_clean(sb_str(&m->content), stderr);
+                fprintf(stderr, "%s\n", color ? "\033[0m" : "");
                 shown = i + 1;
             } else if (m->role == R_TOOL || m->streaming) {
                 break;
@@ -87,15 +133,21 @@ static int print_mode(const char *prompt, const image_t *imgs, int nimgs)
         app_unlock();
         if (!busy) break;
     }
-    char *ans = agent_last_text(a);
+    const char *ans = NULL;
+    for (int i = a->n - 1, first = after(a, before); i >= first && !ans; i--)
+        if (a->m[i]->role == R_ASSISTANT && a->m[i]->content.len) ans = sb_str(&a->m[i]->content);
+    int err = a->state == AS_ERROR;
     if (ans) {
-        fputs(ans, stdout);
+        if (isatty(1)) put_clean(ans, stdout);
+        else fputs(ans, stdout);
         if (!str_ends(ans, "\n")) fputc('\n', stdout);
     }
-    int err = a->state == AS_ERROR;
-    if (err) fprintf(stderr, "nuclear-agent: %s\n", a->error ? a->error : "failed");
-    free(ans);
-    return err ? 1 : 0;
+    if (err) {
+        fputs("nuclear-agent: ", stderr);
+        put_clean(a->error ? a->error : "failed", stderr);
+        fputc('\n', stderr);
+    }
+    return interrupted ? 128 + interrupted : err ? 1 : 0;
 }
 
 int main(int argc, char **argv)
@@ -112,6 +164,7 @@ int main(int argc, char **argv)
         {"allow-read", required_argument, 0, 7}, {"allow-write", required_argument, 0, 8},
         {"unconfined", no_argument, 0, 9},    {"meta-yolo", no_argument, 0, 10},
         {0, 0, 0, 0}};
+    ui_locale();
     const char *mode = NULL, *ep = NULL, *sess = NULL, *config = NULL, *cwd = NULL;
     int cont = 0, print = 0, yolo = 0, init = 0, ascii = 0, nomouse = 0, nomcp = 0, trust = 0, unconfined = 0;
     strlist allow_r, allow_w;
@@ -167,6 +220,9 @@ int main(int argc, char **argv)
         if (!trust_check(d, trust || unconfined)) return 1;
     }
     signal(SIGPIPE, SIG_IGN);
+    /* conversations, outputs and logs: nobody else's business */
+    mkdir_p(data_dir());
+    chmod(data_dir(), 0700);
     net_global_init();
     char *err = NULL;
     if (conf_load(config, &err) < 0) {
@@ -278,6 +334,9 @@ int main(int argc, char **argv)
         rc = app_run();
     }
     sb_free(&prompt);
+    for (int i = 0; i < nimgs; i++) image_free(&imgs[i]); /* the messages have copies */
+    free(imgs);
+    sl_free(&images);
     session_save();
     jobs_kill_all();
     display_stop();

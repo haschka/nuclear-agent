@@ -102,6 +102,27 @@ libncurses-dev libjson-c-dev libcurl4-openssl-dev`.
 Optional at run time: `rg` (faster grep), `xclip`/`xsel`/`wl-copy` (selection),
 language servers (`clangd`, `pylsp`, `rust-analyzer`, `gopls`, ...).
 
+### The Markdown reader
+
+`make install` also installs `nmd`, a small Markdown reader with the agent's
+renderer and colours (it needs no configuration and no model):
+
+```sh
+nmd README.md          # printed when it fits on the screen, else in a pager
+nmd                    # choose among the Markdown files below this directory
+git show HEAD:README.md | nmd
+nmd -w 72 notes.md     # a text width; -n never the pager, -p always
+```
+
+In the pager: `space` / `b` and the arrows move, `]` / `[` jump between
+headings, `t` lists them, `/` `n` `N` search, `q` quits. A file that changes
+on disk is shown anew, which makes `nmd` a preview beside an editor. Selecting
+with the mouse copies. See `nmd(1)`.
+
+### Tests
+
+`make check` needs no network and no model; the second half needs `python3`.
+
 ### Gentoo
 
 `gentoo/app-misc/nuclear-agent/nuclear-agent-9999.ebuild` is a live ebuild
@@ -569,6 +590,12 @@ works.
      plan, the notes, the diff, the last report and the captured test
      output, and names **one** next task; a fresh worker does it and
      rewrites the notes; the test runs again.
+
+   A check written by a model can be wrong itself. Candidates cannot change
+   it, but a manager can report it with its reasons: an agent of its own
+   then compares it with the task and corrects it only where it contradicts
+   the task (at most twice a run; `check-review-<n>.md`; never with
+   `team.test_command`).
 
    A failing test overrides a manager's "done"; a manager that repeats its
    last task ends the candidate (no progress); a worker cut off at its
