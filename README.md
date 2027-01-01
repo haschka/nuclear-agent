@@ -114,8 +114,11 @@ git show HEAD:README.md | nmd
 nmd -w 72 notes.md     # a text width; -n never the pager, -p always
 ```
 
-In the pager: `space` / `b` and the arrows move, `]` / `[` jump between
-headings, `t` lists them, `/` `n` `N` search, `q` quits. A file that changes
+The pager has Emacs keys: `C-s` and `C-r` search while you type (again for the
+next match, `RET` stays there, `C-g` goes back), `C-v` `M-v` `C-n` `C-p`
+`M-<` `M->` move, `M-n` `M-p` jump between headings, `C-x C-c` quits. Short
+ones work too: `space` / `b`, `]` / `[`, `/` `n` `N`, `q`; `t` lists the
+headings. A file that changes
 on disk is shown anew, which makes `nmd` a preview beside an editor. Selecting
 with the mouse copies. See `nmd(1)`.
 

@@ -40,25 +40,40 @@ Leave the mouse to the terminal.
 Help, and the version.
 .SH KEYS
 .TP
-.BR space ", " b ", " d ", " u ", " j ", " k ", arrows"
-Move by a page, half a page, a line.
+.BR C\-s ", " C\-r
+Search forward or backward while you type. Again: the next match in that
+direction, past the end when it failed there; with no text yet, the last
+search. \fBRET\fR stays at the match, \fBC\-g\fR goes back to where the search
+began, \fBDEL\fR takes a letter back, any other key ends the search and does
+its work. Capitals in the text make it case sensitive.
 .TP
-.BR g ", " G
+.BR C\-v ", " M\-v ", " space ", " b
+Forward and back by a page;
+.BR d " and " u
+by half a page.
+.TP
+.BR C\-n ", " C\-p ", " j ", " k ", arrows"
+By a line.
+.TP
+.BR M\-< ", " M\-> ", " g ", " G
 To the start, to the end.
 .TP
-.BR ] ", " [
+.BR M\-n ", " M\-p ", " ] ", " [
 To the next and the previous heading.
 .TP
 .B t
-The table of contents.
+The table of contents; typing filters it.
 .TP
 .BR / ", " n ", " N
-Search; the next and the previous match.
+Search as with \fBC\-s\fR; the next and the previous match.
+.TP
+.B M\-w
+Copy the selected text to the clipboard.
 .TP
 .B r
 Read the file again (this also happens by itself when it changes).
 .TP
-.B q
+.BR "C\-x C\-c" ", " C\-q ", " q
 Quit.
 .PP
 Dragging with the mouse copies the text to the primary selection.

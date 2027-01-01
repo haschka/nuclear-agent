@@ -49,9 +49,12 @@ static void usage(FILE *f)
           "      --no-mouse       leave the mouse to the terminal\n"
           "  -h, --help           this text\n"
           "  -V, --version        the version\n\n"
-          "pager keys: space/b page, d/u half a page, j/k line, g/G start/end, ]/[ next and\n"
-          "previous heading, t contents, / search, n/N next and previous match, r reload,\n"
-          "q quit. A changed file is reloaded by itself. Dragging with the mouse copies.\n", f);
+          "pager keys, as in Emacs: C-s C-r search while you type (again: next match, RET\n"
+          "stay, C-g back), C-v M-v page, C-n C-p line, M-< M-> start and end, M-n M-p next\n"
+          "and previous heading, M-w copy the selection, C-x C-c quit. Short ones: space/b\n"
+          "page, d/u half a page, j/k line, g/G start/end, ]/[ headings, / search, n/N next\n"
+          "and previous match, t contents, r reload, q quit. A changed file is reloaded by\n"
+          "itself. Dragging with the mouse copies.\n", f);
 }
 
 /* ======================================================================
@@ -222,6 +225,8 @@ static struct {
     char *find;     /* the search text */
     char *msg;      /* shown once in the last row */
     pos_t a, b;     /* the mouse selection */
+    pos_t cur;      /* the match the search is at */
+    const char *label; /* while searching: shown in the last row with the text */
 } P;
 
 static int page_h(void) { return NA_MAX(LINES - 4, 1); } /* bar, frame, hints */
@@ -249,7 +254,7 @@ static void relayout(void)
         int i = 0;
         for (; i < P.d->l.n && logical > 0; i++) logical -= !P.d->l.v[i].cont;
         P.top = i;
-        P.a.line = -1;
+        P.a.line = P.cur.line = -1;
     }
     clamp_top();
 }
@@ -271,19 +276,63 @@ static const char *find_in(const char *s)
     return strcasestr(s, P.find);
 }
 
-static void search(int from, int dir)
+/* the next match after (dir 1) or before (-1) p, also at p itself with
+ * here; the result in *out, 0 if there is none up to the end */
+static int match_from(pos_t p, int dir, int here, pos_t *out)
 {
-    if (str_empty(P.find) || !P.d->l.n) return;
-    int n = P.d->l.n;
-    for (int k = 0; k < n; k++) {
-        int i = ((from + dir * k) % n + n) % n;
-        if (!find_in(P.d->l.v[i].text)) continue;
-        if (dir > 0 ? i < from : i > from) say("search continued at the other end");
-        P.top = i;
-        clamp_top();
-        return;
+    if (str_empty(P.find)) return 0;
+    for (int i = p.line; i >= 0 && i < P.d->l.n; i += dir) {
+        const char *t = P.d->l.v[i].text, *last = NULL;
+        for (const char *m = t; (m = find_in(m)); m++) {
+            size_t off = (size_t)(m - t);
+            if (i == p.line && (dir > 0 ? off < p.off + !here : off + !here > p.off)) {
+                if (dir > 0) continue;
+                break;
+            }
+            last = m;
+            if (dir > 0) break;
+        }
+        if (last) {
+            *out = (pos_t){i, (size_t)(last - t)};
+            return 1;
+        }
     }
-    say("not found");
+    return 0;
+}
+
+/* go to a match; the page moves only when it is not on the screen */
+static void go_match(pos_t p)
+{
+    P.cur = p;
+    if (p.line < P.top || p.line >= P.top + page_h()) P.top = p.line - page_h() / 3;
+    clamp_top();
+}
+
+/* where a search starts: the current match if it is on the screen, else the
+ * edge of the page */
+static pos_t search_origin(int dir)
+{
+    if (P.cur.line >= P.top && P.cur.line < P.top + page_h()) return P.cur;
+    if (dir > 0) return (pos_t){P.top, 0};
+    return (pos_t){NA_MIN(P.top + page_h(), P.d->l.n) - 1, (size_t)1 << 30};
+}
+
+static pos_t doc_edge(int dir)
+{
+    return dir > 0 ? (pos_t){0, 0} : (pos_t){P.d->l.n - 1, (size_t)1 << 30};
+}
+
+/* n and N: the next match of the last search, around the end */
+static void search_again(int dir)
+{
+    pos_t p, from = search_origin(dir);
+    int at_match = from.line == P.cur.line && from.off == P.cur.off;
+    if (str_empty(P.find)) say("nothing to search for yet (C-s)");
+    else if (match_from(from, dir, !at_match, &p)) go_match(p);
+    else if (match_from(doc_edge(dir), dir, 1, &p)) {
+        go_match(p);
+        say("search continued at the other end");
+    } else say("not found");
 }
 
 static void sel_order(pos_t *a, pos_t *b)
@@ -306,7 +355,8 @@ static void draw_line(int y, int i, int w)
         size_t fl = strlen(P.find);
         for (const char *m = l->text; (m = find_in(m)); m += fl) {
             int mx = u8_width_n(l->text, (size_t)(m - l->text));
-            put_strn(y, x + mx, w - mx, sty(C_MATCH), m, fl);
+            int here = P.cur.line == i && P.cur.off == (size_t)(m - l->text);
+            put_strn(y, x + mx, w - mx, sty(here ? C_BADGE : C_MATCH), m, fl);
         }
     }
     if (P.a.line >= 0) {
@@ -349,9 +399,13 @@ static void draw(void)
         }
     for (int i = 0; i < h && P.top + i < n; i++) draw_line(2 + i, P.top + i, W - 4);
     draw_scroll_edge(2, W - 1, h, P.top, n);
-    static const char *const keys[] = {"q", "quit", "space", "page", "/", "search", "t", "contents",
-                                       "]", "next heading", "r", "reload", NULL, NULL};
-    if (P.msg) {
+    static const char *const keys[] = {"C-s C-r", "search", "C-v M-v", "page", "M-n M-p", "heading",
+                                       "t", "contents", "r", "reload", "q", "quit", NULL, NULL};
+    if (P.label) {
+        int px = 1 + put_str(LINES - 1, 1, W - 2, sty(C_PROMPT), P.label);
+        px += put_str(LINES - 1, px, W - px - 1, sty(C_NORMAL), P.find ? P.find : "");
+        put_str(LINES - 1, px, 1, sty(C_BADGE), " ");
+    } else if (P.msg) {
         put_str_ell(LINES - 1, 1, W - 2, sty(C_WARN), P.msg);
         say(NULL);
     } else {
@@ -360,36 +414,93 @@ static void draw(void)
     refresh();
 }
 
-/* a line of input in the last row; NULL when cancelled */
-static char *ask(const char *label)
+static void mouse(void);
+
+/* Incremental search as in Emacs: every letter moves to the first match from
+ * where the search began, C-s and C-r go on in their direction (past the end
+ * when it failed there), with no text yet they take the last one. RET stays,
+ * C-g goes back, any other key ends the search and does its work: it is
+ * returned (0: none). */
+static int isearch(int dir)
 {
+    static const char *const labels[2][3] = {
+        {"I-search backward: ", "Failing I-search backward: ", "Wrapped I-search backward: "},
+        {"I-search: ", "Failing I-search: ", "Wrapped I-search: "}};
+    char *old = P.find;
+    int top0 = P.top, failed = 0, wrapped = 0, key = 0;
+    pos_t cur0 = P.cur, start = search_origin(dir), p;
     strbuf b;
     sb_init(&b);
+    P.find = NULL;
+    P.cur.line = -1;
     for (;;) {
-        fill(LINES - 1, 0, COLS, sty(C_NORMAL));
-        int x = 1 + put_str(LINES - 1, 1, COLS - 2, sty(C_PROMPT), label);
-        x += put_str(LINES - 1, x, COLS - x - 1, sty(C_NORMAL), sb_str(&b));
-        put_str(LINES - 1, x, 1, sty(C_BADGE), " ");
-        refresh();
-        int k = ui_getkey(1000);
-        if (k == KQUIT || k == 27 || k == CTRL('g') || k == CTRL('c') || (k == 127 && !b.len)) {
-            sb_free(&b);
-            return NULL;
+        P.label = labels[dir > 0][failed ? 1 : wrapped ? 2 : 0];
+        draw();
+        int k = ui_getkey(1000), edited = 0;
+        if (k == -1 || k == KEY_RESIZE) continue;
+        if (k == KMOUSE && ui_last_mouse()->type != MB_PRESS) {
+            mouse();
+            clamp_top();
+            continue;
         }
-        if (k == '\r' || k == CTRL('j')) return sb_steal(&b);
-        if (k == 127 || k == CTRL('h')) {
+        if (k == CTRL('g') || k == 27) {
+            free(P.find);
+            P.find = old;
+            old = NULL;
+            P.top = top0;
+            P.cur = cur0;
+            break;
+        }
+        if (k == CTRL('s') || k == CTRL('r')) {
+            int d = k == CTRL('s') ? 1 : -1, turned = d != dir;
+            dir = d;
+            if (!b.len) {
+                if (str_empty(old)) continue;
+                sb_add(&b, old);
+                edited = 1;
+            } else {
+                int found = failed && !turned ? match_from(doc_edge(dir), dir, 1, &p)
+                                              : match_from(P.cur.line >= 0 ? P.cur : start, dir, 0, &p);
+                if (found && failed && !turned) wrapped = 1;
+                failed = !found;
+                if (found) {
+                    go_match(p);
+                    start = p; /* more letters go on from here */
+                }
+                continue;
+            }
+        } else if (k == 127 || k == CTRL('h') || k == KEY_BACKSPACE) {
             if (b.len) b.len -= u8_prev_len(b.s, b.len), b.s[b.len] = 0;
-        } else if (k == CTRL('u')) {
-            sb_clear(&b);
+            edited = 1;
         } else if (k == KPASTE) {
             const char *t = ui_paste_text();
             sb_addn(&b, t, strcspn(t, "\n"));
-        } else if (k >= 0x20 && k < 0x110000 && k != KEY_RESIZE && !(k >= KEY_MIN && k <= KEY_MAX)) {
+            edited = 1;
+        } else if (k >= 0x20 && k < 0x110000 && !(k >= KEY_MIN && k <= KEY_MAX)) {
             char mb[8];
             int l = wctomb(mb, (wchar_t)k);
             if (l > 0) sb_addn(&b, mb, (size_t)l);
+            edited = 1;
+        }
+        if (!edited) {
+            if (k != '\r' && k != CTRL('j')) key = k;
+            break;
+        }
+        free(P.find);
+        P.find = b.len ? xstrdup(b.s) : NULL;
+        wrapped = 0;
+        failed = b.len && !match_from(start, dir, 1, &p);
+        if (b.len && !failed) go_match(p);
+        else {
+            P.cur.line = -1;
+            if (!b.len) P.top = top0;
         }
     }
+    P.label = NULL;
+    if (!P.find) P.find = old; /* nothing typed: n still repeats the last */
+    else free(old);
+    sb_free(&b);
+    return key;
 }
 
 /* a list to choose from, typing filters; the index or -1 */
@@ -427,7 +538,7 @@ static int choose(const char *title, const strlist *items, int cur)
         put_hints(LINES - 1, 1, COLS - 2, keys);
         refresh();
         int k = ui_getkey(1000);
-        if (k == KQUIT || k == 27 || k == CTRL('g') || k == CTRL('c') || (k == 'q' && !q.len)) break;
+        if (k == KQUIT || k == 27 || k == CTRL('g') || k == CTRL('c') || k == CTRL('q') || (k == 'q' && !q.len)) break;
         if (k == KMOUSE) {
             const mouse_ev *e = ui_last_mouse();
             if (e->type == MB_WHEEL_UP) k = KEY_UP;
@@ -440,12 +551,12 @@ static int choose(const char *title, const strlist *items, int cur)
         if (k == '\r' || k == CTRL('j')) {
             if (n) res = map[at];
             if (n) break;
-        } else if (k == KEY_UP || k == CTRL('p')) at--;
-        else if (k == KEY_DOWN || k == CTRL('n')) at++;
-        else if (k == KEY_PPAGE) at -= h;
-        else if (k == KEY_NPAGE) at += h;
-        else if (k == KEY_HOME) at = 0;
-        else if (k == KEY_END) at = n - 1;
+        } else if (k == KEY_UP || k == CTRL('p') || k == CTRL('r')) at--;
+        else if (k == KEY_DOWN || k == CTRL('n') || k == CTRL('s')) at++;
+        else if (k == KEY_PPAGE || k == (KMETA | 'v')) at -= h;
+        else if (k == KEY_NPAGE || k == CTRL('v')) at += h;
+        else if (k == KEY_HOME || k == (KMETA | '<')) at = 0;
+        else if (k == KEY_END || k == (KMETA | '>')) at = n - 1;
         else if (k == 127 || k == CTRL('h')) {
             if (q.len) q.len -= u8_prev_len(q.s, q.len), q.s[q.len] = 0;
             continue;
@@ -489,7 +600,7 @@ static pos_t mouse_pos(const mouse_ev *e)
     return p;
 }
 
-static void copy_selection(void)
+static void copy_selection(int clipboard)
 {
     pos_t a, b;
     sel_order(&a, &b);
@@ -501,7 +612,7 @@ static void copy_selection(void)
         if (i > a.line) sb_addc(&s, P.d->l.v[i].cont && !P.d->l.v[i].bg ? ' ' : '\n');
         if (e > f) sb_addn(&s, t + f, e - f);
     }
-    if (s.len) ui_copy(s.s, 0);
+    if (s.len) ui_copy(s.s, clipboard);
     sb_free(&s);
 }
 
@@ -525,7 +636,7 @@ static void mouse(void)
     case MB_RELEASE:
         if (P.a.line < 0) break;
         if (P.a.line == P.b.line && P.a.off == P.b.off) P.a.line = -1;
-        else copy_selection();
+        else copy_selection(0);
         break;
     default: break;
     }
@@ -547,7 +658,7 @@ static void reload(int by_hand)
     }
     doc_layout(P.d, text_width(COLS - 5));
     P.top = top;
-    P.a.line = -1;
+    P.a.line = P.cur.line = -1;
     say("reloaded");
 }
 
@@ -556,22 +667,31 @@ static void pager(doc_t *d)
 {
     memset(&P, 0, sizeof(P));
     P.d = d;
-    P.a.line = -1;
-    for (;;) {
-        draw();
-        int k = ui_getkey(1000), h = page_h();
+    P.a.line = P.cur.line = -1;
+    for (int next = 0;;) {
+        if (!next) draw();
+        int k = next ? next : ui_getkey(1000), h = page_h();
+        next = 0;
         switch (k) {
         case KQUIT:
         case 'q':
         case 'Q':
-        case CTRL('c'): goto out;
+        case CTRL('q'):
+        case CTRL('c'): goto out; /* C-x C-c too: the C-x does nothing */
         case -1: reload(0); break;
         case KMOUSE: mouse(); break;
         case 27:
         case CTRL('g'):
             free(P.find);
             P.find = NULL;
-            P.a.line = -1;
+            P.a.line = P.cur.line = -1;
+            break;
+        case KMETA | 'w':
+            if (P.a.line < 0) say("select with the mouse first");
+            else {
+                copy_selection(1);
+                say("copied to the clipboard");
+            }
             break;
         case ' ':
         case 'f':
@@ -601,6 +721,7 @@ static void pager(doc_t *d)
         case '>':
         case KMETA | '>':
         case KEY_END: P.top = d->l.n; break;
+        case KMETA | 'n':
         case ']':
             for (int i = P.top + 1; i < d->l.n; i++)
                 if (heading(i)) {
@@ -608,6 +729,7 @@ static void pager(doc_t *d)
                     break;
                 }
             break;
+        case KMETA | 'p':
         case '[':
             for (int i = NA_MIN(P.top, d->l.n) - 1; i >= 0; i--)
                 if (heading(i)) {
@@ -625,20 +747,10 @@ static void pager(doc_t *d)
             ui_resume();
             break;
         case '/':
-        case CTRL('s'): {
-            char *s = ask("/");
-            if (!s) break;
-            if (*s) {
-                free(P.find);
-                P.find = s;
-            } else {
-                free(s); /* an empty one repeats the last */
-            }
-            search(P.top, 1);
-            break;
-        }
-        case 'n': search(P.top + 1, 1); break;
-        case 'N': search(P.top - 1, -1); break;
+        case CTRL('s'): next = isearch(1); break;
+        case CTRL('r'): next = isearch(-1); break;
+        case 'n': search_again(1); break;
+        case 'N': search_again(-1); break;
         default: break;
         }
         if (k != -1) clamp_top();
